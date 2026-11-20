@@ -49,6 +49,10 @@
     const checked = entries.filter(box => box.checked).map(box => box.value);
     const unchecked = entries.filter(box => !box.checked).map(box => box.value);
     if (unchecked.length === 0) writeSelection(parameter, '', []);
+    // A truncated checklist does not hold every value. Unless the user deselected all of them first
+    // and then picked values, only the unchecked values are excluded: an include list would also
+    // hide every value that was never loaded.
+    else if (state.truncated && !state.clearedAll) writeSelection(parameter, '-exclude', unchecked);
     else if (checked.length === 0) writeSelection(parameter, '-none', ['true']);
     else if (checked.length <= unchecked.length) writeSelection(parameter, '', checked);
     else writeSelection(parameter, '-exclude', unchecked);
@@ -75,7 +79,8 @@
       box.className = 'checkbox checkbox-sm shrink-0';
       box.value = option.value;
       box.defaultChecked = option.checked;
-      box.checked = state.reset || box.defaultChecked;
+      // After "deselect all", values found later by the search start unchecked as well.
+      box.checked = !state.clearedAll && (state.reset || box.defaultChecked);
       label.appendChild(box);
 
       if (option.color) {
@@ -174,6 +179,7 @@
       apply: panel.querySelector('[data-checklist-apply]'),
       resetButton: panel.querySelector('[data-checklist-reset]'),
       reset: false,
+      clearedAll: false,
       searchRevision: 0
     };
     checklists.set(state.parameter, state);
@@ -184,16 +190,20 @@
     state.search?.addEventListener('input', () => searchChecklist(state));
     state.options.addEventListener('change', () => updateMaster(state));
     state.master.addEventListener('change', () => {
-      for (const box of visibleBoxes(state)) box.checked = state.master.checked;
+      const visible = visibleBoxes(state);
+      for (const box of visible) box.checked = state.master.checked;
+      if (visible.length === state.boxes.size) state.clearedAll = !state.master.checked;
       updateMaster(state);
     });
     state.resetButton.addEventListener('click', () => {
       state.reset = true;
+      state.clearedAll = false;
       for (const box of state.boxes.values()) box.checked = true;
       updateMaster(state);
     });
     panel.querySelector('[data-checklist-cancel]').addEventListener('click', () => {
       state.reset = false;
+      state.clearedAll = false;
       for (const box of state.boxes.values()) box.checked = box.defaultChecked;
       updateMaster(state);
       dropdown.open = false;

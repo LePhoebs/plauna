@@ -531,7 +531,7 @@ The bar above the list lets you narrow the e-mails down by:
 - "Reset" to start again with that column unfiltered. Press "Apply" to confirm.
 - "Cancel" to discard changes made since the popover was opened.
 
-The "Subject", "From" and "To" checklists initially load up to 500 values each. When a column has more values, its checklist lists those of the newest e-mails, alphabetically, and says so below the list. Its search field then also searches every other value on the server (from two characters on) and adds the matches to the checklist, so a sender or recipient that did not fit can still be picked. A value selected that way stays in the checklist after "Apply".
+The "Subject", "From" and "To" checklists initially load up to 500 values each. When a column has more values, its checklist lists those of the newest e-mails, alphabetically, and says so below the list. Its search field then also searches every other value on the server (from two characters on) and adds the matches to the checklist, so a sender or recipient that did not fit can still be picked. A value selected that way stays in the checklist after "Apply". Because such a checklist does not hold every value, unchecking values there hides only those values; e-mails from values that were never loaded stay visible. To show only a few values instead, first clear every checkbox with "Select all visible" while the search field is empty and then check the ones you want.
 
 "Select all visible" ("Select all" in the category filter) only changes the checkboxes currently shown, which is useful after narrowing a long checklist with its search field. It does not apply the filter by itself. Checklist changes remain local until "Apply" is pressed.
 
