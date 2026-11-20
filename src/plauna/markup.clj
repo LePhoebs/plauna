@@ -203,12 +203,16 @@
                                 (str (Math/round (* 100.0 (double confidence))) " %"))))))
 
 (defn list-emails
-  "filter-options supplies the Excel-style column filter dropdowns' possible values:
-   {:categories ... :subjects ... :senders ... :recipients ...}"
-  ([emails page-info filter-options]
-   (render "emails.html" (merge {:emails (map list-row emails) :page page-info :header "Emails" :active-nav :emails} filter-options)))
-  ([emails page-info filter-options messages]
-   (render "emails.html" (merge {:emails (map list-row emails) :page page-info :header "Emails" :messages (mapv type->toast-role messages) :active-nav :emails} filter-options))))
+  ([emails page-info options]
+   (list-emails emails page-info options []))
+  ([emails page-info options messages]
+   (render "emails.html"
+           (merge {:emails (map list-row emails) :page page-info :header "Emails" :active-nav :emails
+                   :messages (mapv type->toast-role messages)
+                   :checklist-text {:from {:search (i18n/t :list.search-senders) :truncated (i18n/t :list.truncated-from)}
+                                    :subject {:search (i18n/t :list.search-subjects) :truncated (i18n/t :list.truncated-subject)}
+                                    :to {:search (i18n/t :list.search-recipients) :truncated (i18n/t :list.truncated-to)}}}
+                  options))))
 
 (defn list-email-contents
   "category-scores: the model's most likely categories of the e-mail ([{:id :name :color

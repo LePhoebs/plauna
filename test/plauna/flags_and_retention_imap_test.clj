@@ -1,9 +1,12 @@
 (ns plauna.flags-and-retention-imap-test
   "Apple Mail flags and moving expired e-mails to the trash, against a real IMAP server (GreenMail)."
   (:require [clojure.test :refer :all]
+            [next.jdbc :as jdbc]
             [plauna.client :as client]
             [plauna.core.email]
             [plauna.database :as db]
+            [plauna.files :as files]
+            [plauna.server :as server]
             [taoensso.telemere :as t])
   (:import (com.icegreen.greenmail.util GreenMail ServerSetupTest)
            (jakarta.mail Flags$Flag Folder Message Message$RecipientType Session Store)
@@ -63,6 +66,7 @@
           (.create (.getFolder store "Trash") Folder/HOLDS_MESSAGES))
         (with-redefs [client/connection-data-from-id (fn [_] {:config config})
                       client/connected? (constantly true)
+                      db/still-expired? (constantly true)
                       db/mark-email-expired! (fn [message-id folder] (swap! marked conj [message-id folder]))
                       ;; "parcels" keeps its e-mails in the INBOX; "work" files into its own folder.
                       db/category-by-name (fn [name] ({"parcels" {:name "parcels" :destination_folder "INBOX" :flag_color "orange"}
@@ -109,6 +113,61 @@
             (is (nil? (flags-of config "INBOX" "<kept@x>")))
             (is (= #{:flagged "$MailFlagBit0" "$MailFlagBit1"} (flags-of config "Work" "<kept@x>"))))))
       (finally (.stop greenmail)))))
+
+(deftest removing-a-category-during-retention-keeps-the-email-in-imap
+  (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))
+        database (java.io.File/createTempFile "plauna-retention-" ".db")
+        listed (promise)
+        resume (promise)
+        find-by-id client/find-by-message-id
+        kept-inline "<keep-from-list@example.test>"
+        kept-details "<keep-from-details@example.test>"
+        expired "<still-expired@example.test>"
+        ids [kept-inline kept-details expired]]
+    (try
+      (.setUser greenmail imap-user "secret")
+      (let [{connection-id :id :as config} (connection-config greenmail)]
+        (with-redefs [files/path-to-db-file (constantly (.getPath database))
+                      client/connection-data-from-id (constantly {:config config})
+                      client/connected? (constantly true)
+                      client/find-by-message-id (fn [folder message-id]
+                                                  (let [found (find-by-id folder message-id)]
+                                                    (when (= message-id kept-inline)
+                                                      (deliver listed (boolean (seq found)))
+                                                      (when-not (deref resume 5000 false)
+                                                        (throw (ex-info "Retention test did not resume" {}))))
+                                                    found))]
+          (db/create-db)
+          (db/create-category "parcels" "INBOX" nil nil 1)
+          (let [category-id (:id (db/category-by-name "parcels"))]
+            (db/save-headers (mapv (fn [id date] {:message-id id :date date}) ids [100 200 300]))
+            (db/update-metadata-batch (mapv (fn [id] {:message-id id :category-id category-id :connection-id connection-id}) ids))
+            (doseq [id ids]
+              (db/update-email-folder id "INBOX"))
+            (jdbc/execute! (db/ds) ["UPDATE metadata SET categorized_at = NULL"]))
+          (with-open [^Store store (client/login config)]
+            (.appendMessages (.getFolder store "INBOX") (into-array Message (map message ids)))
+            (.create (.getFolder store "Trash") Folder/HOLDS_MESSAGES))
+          (let [routes (server/make-routes {})
+                run (future (server/run-retention!))]
+            (try
+              (is (true? (deref listed 5000 false)) "The active retention run has already found the candidate on IMAP")
+              (is (= 204 (:status (routes {:request-method :post :uri "/metadata/category"
+                                          :params {:message-id kept-inline :category ""}}))))
+              (is (= 303 (:status (routes {:request-method :post :uri "/metadata"
+                                          :params {:message-id kept-details :category "" :language "eng"
+                                                   :category-confidence "1" :language-confidence "1" :move "on"}}))))
+              (finally (deliver resume true)))
+            (is (= {:skipped 2 :trashed 1} (deref run 5000 {})) "The other expired e-mail is still moved")
+            (doseq [kept [kept-inline kept-details]]
+              (is (= #{} (flags-of config "INBOX" kept)))
+              (is (nil? (flags-of config "Trash" kept)))
+              (is (= "INBOX" (db/email-folder kept)))
+              (is (nil? (:category-id (db/email-category-state kept)))))
+            (is (= #{} (flags-of config "Trash" expired))))))
+      (finally
+        (.stop greenmail)
+        (.delete database)))))
 
 (deftest a-non-ascii-message-id-is-stored-in-ascii-and-found-on-the-server
   (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]
@@ -222,6 +281,7 @@
                  (finally (.close inbox false)))))
         (with-redefs [client/connection-data-from-id (fn [_] {:config config})
                       client/connected? (constantly true)
+                      db/still-expired? (constantly true)
                       db/mark-email-expired! (fn [& _] (throw (ex-info "A kept copy must keep the record" {})))
                       db/category-by-name (fn [_] {:name "parcels" :destination_folder "INBOX" :flag_color "orange"})]
           (is (= {:protected 1} (client/trash-expired-emails! "conn-flags" [{:message-id "<twice@x>" :folder "INBOX" :protect? true :category "parcels"}]))))

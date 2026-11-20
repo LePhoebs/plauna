@@ -16,9 +16,22 @@
         "A table created by the migrations but missing here would silently stay behind in SQLite"))
   "The SQLite -> MariaDB copy covers every table of the schema")
 
-(deftest multi-row-insert-statement-is-idempotent
-  (is (= "INSERT INTO t (a, b) VALUES (?, ?), (?, ?) ON DUPLICATE KEY UPDATE a = a"
+(deftest multi-row-insert-does-not-ignore-duplicate-keys
+  (is (= "INSERT INTO t (a, b) VALUES (?, ?), (?, ?)"
          (migration/insert-sql "t" ["a" "b"] 2))))
+
+(deftest a-row-count-mismatch-aborts-the-copy
+  (let [file (java.io.File/createTempFile "plauna-migration-count-" ".db")
+        ds (migration/sqlite-ds (.getAbsolutePath file))]
+    (try
+      (next.jdbc/execute! ds ["CREATE TABLE messages (id INTEGER PRIMARY KEY)"])
+      (next.jdbc/execute! ds ["CREATE TRIGGER omit_row BEFORE INSERT ON messages WHEN NEW.id = 2 BEGIN SELECT RAISE(IGNORE); END"])
+      (with-redefs [migration/source-rows (fn [_ _] [{:id 1} {:id 2}])]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"expected 2, found 1"
+                              (next.jdbc/with-transaction [target ds]
+                                (#'migration/migrate-table! nil target "messages")))))
+      (is (= [] (next.jdbc/execute! ds ["SELECT id FROM messages"])))
+      (finally (io/delete-file file true)))))
 
 (deftest source-rows-stream-plain-unqualified-maps
   ;; next.jdbc's plan builds rows with the builder passed to `plan`; a builder passed only to

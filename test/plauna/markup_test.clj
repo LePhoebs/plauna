@@ -261,20 +261,23 @@
       (is (re-find #"<option value=\"\"\s*>n/a</option>" html) "n/a clears the category, like the row dropdown")
       (is (not (str/includes? empty-html "id=\"bulk-category-bar\"")) "No bar without e-mails"))))
 
-(deftest email-list-marks-a-cut-off-sender-checklist-for-the-server-search
+(deftest email-list-carries-applied-column-filters-in-every-form
   (with-redefs [client/disconnected-connections (fn [] [])]
-    (let [render (fn [truncated?]
-                   (markup/list-emails [] {:filter "all" :size 20 :page 1 :total-pages 0}
-                                       {:categories [] :category-filter-options [] :subjects [] :recipients []
-                                        :senders [{:contact_key "k" :name "Zed" :address "zed@example.com" :checked? true}]
-                                        :senders-truncated? truncated?}))
-          cut-off (render true)
-          complete (render false)]
-      (is (str/includes? cut-off "data-column=\"from\""))
-      (is (str/includes? cut-off "data-input-name=\"from-keys\" data-master-id=\"from-filter-select-all\" data-truncated=\"true\""))
-      (is (str/includes? cut-off "Only the senders of the newest e-mails are listed."))
-      (is (str/includes? complete "data-input-name=\"from-keys\" data-master-id=\"from-filter-select-all\" data-truncated=\"false\""))
-      (is (not (str/includes? complete "Only the senders of the newest e-mails are listed."))))))
+    (let [html (markup/list-emails [] {:filter "all" :size 20 :page 2 :total-pages 3
+                                       :show-column-filters? true
+                                       :subject-values ["Bill & receipt"]
+                                       :from-keys-exclude ["sender-1"]
+                                       :to-keys-none "true"
+                                       :category-ids ["n-a"]}
+                                   {:categories []})]
+      ;; Main form plus four pagination forms above and below the table.
+      (is (= 9 (count (re-seq #"name=\"subject-values\" value=\"Bill &amp; receipt\"" html))))
+      (is (= 9 (count (re-seq #"name=\"from-keys-exclude\" value=\"sender-1\"" html))))
+      (is (= 9 (count (re-seq #"name=\"to-keys-none\" value=\"true\"" html))))
+      (is (= 9 (count (re-seq #"name=\"category-ids\" value=\"n-a\"" html))))
+      (is (str/includes? html "data-column=\"from\" data-parameter=\"from-keys\""))
+      (is (str/includes? html "aria-label=\"Search senders\""))
+      (is (str/includes? html "data-checklist-options></div>")))))
 
 (deftest email-list-renders-explicit-column-filter-workflow-and-active-chips
   (with-redefs [client/disconnected-connections (fn [] [])]
@@ -285,10 +288,7 @@
                  :search-active? true :search-text "annual invoice"
                  :subject-filter-active? true :subject-filter-label "Subject: 1 selected"
                  :subject-filter-badge "1"}
-                {:categories [] :category-filter-options []
-                 :subjects [{:subject "Invoice" :checked? true}
-                            {:subject "Newsletter" :checked? false}]
-                 :senders [] :recipients []})]
+                {:categories []})]
       (is (str/includes? html "Text: annual invoice"))
       (is (str/includes? html "Subject: 1 selected"))
       (is (str/includes? html "Select all visible"))
@@ -308,8 +308,7 @@
       (is (str/includes? html ">Apply</button>"))
       (is (str/includes? html ">Reset</button>"))
       (is (str/includes? html ">Cancel</button>"))
-      (is (str/includes? html "data-applied-checked=\"true\""))
-      (is (str/includes? html "data-applied-checked=\"false\""))
+      (is (str/includes? html "/js/email-filters.js"))
       (is (not (str/includes? html "onchange=\"document.getElementById('page-form').submit()\"")))))
   "Column-filter edits stay local until Apply and active filters remain visible above the table")
 

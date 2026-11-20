@@ -8,7 +8,8 @@
             [plauna.core.flags :as flags]
             [plauna.preferences :as preferences]
             [plauna.util.page :as page]
-            [plauna.util.sql :as sql])
+            [plauna.util.sql :as sql]
+            [cheshire.core :as json])
   (:import (jakarta.mail Folder)))
 
 (def ^:private like-contains
@@ -114,12 +115,12 @@
   (some-> search-text (str/replace "\"" "") str/trim))
 
 (defn- resolve-search-ids
-  "SQLite only: the message ids whose body contains search-text, resolved ONCE. The e-mail list runs six
-   statements per page (four checklist scopes, the page, the count) and every one of them would
-   otherwise rescan the whole bodies table with LIKE. nil when unavailable (the caller keeps the subquery)."
-  [db db-type search-text]
+  "SQLite only: resolve the message ids whose body contains search-text so the page and count can share
+   them instead of each scanning bodies with LIKE. date-where (nil without a date filter) restricts the
+   scan to the e-mails of the date range up front. nil when unavailable (the caller keeps the subquery)."
+  [db db-type search-text date-where]
   (when (= :sqlite db-type)
-    (try (int/fetch-content-match-ids db (literal-search-text search-text))
+    (try (int/fetch-content-match-ids db (literal-search-text search-text) date-where)
          (catch Exception e
            (t/log! {:level :warn :error e} "Could not pre-resolve the body search; using the subquery instead.")
            nil))))
@@ -144,6 +145,11 @@
       (and (some? resolved-ids) (<= (count resolved-ids) max-inlined-search-ids))
       [:in :headers.message-id (vec resolved-ids)]
 
+      ;; Too many ids for bind variables: pass them as ONE JSON array parameter instead of repeating the
+      ;; LIKE scan over every body in the list, count and category statements (SQLite's json_each).
+      (some? resolved-ids)
+      [:in :headers.message-id {:select [:value] :from [[[:json_each (json/generate-string (vec resolved-ids))]]]}]
+
       :else
       (related-message->where :bodies :bodies.message-id
                               (like-contains :bodies.content (literal-search-text search-text))
@@ -154,7 +160,7 @@
    [\"sender\" \":sender\"] — legacy rows may store the type with a leading colon, see the defensive
    strip in core.email/construct-participants). selection is {:include [...]} to match only those
    contact-keys, or {:exclude [...]} to hide the e-mails that involve one of those contact-keys (the
-   checklist UI submits whichever list is shorter — see emails.html's submitFilterForm — so a mailbox
+   checklist UI starts with whichever list is shorter — see email-filters.js — so a mailbox
    with hundreds of senders never has to send hundreds of query parameters just to exclude a few).
    Exclusion is a NOT over the excluded participants, not a semi-join over the remaining ones: an
    e-mail with no participant of the type at all (the user was only in Cc, or the sender could not be
@@ -564,7 +570,7 @@
 (defn- checklist-selection
   "Normalize a checklist filter's raw request parameters into
    {:include [...] :exclude [...] :none? boolean}.
-   Exactly one side is ever populated by the UI (see emails.html's submitFilterForm), but both are
+   Exactly one side is ever populated by the UI (see email-filters.js), but both are
    defensively blank-filtered here."
   [parameters include-key exclude-key none-key]
   {:include (remove str/blank? (get parameters include-key))
@@ -663,11 +669,10 @@
                                     (long (or (:fulltext-min-token-length context)
                                               default-fulltext-min-token-length)))
         search-text (:search-text parameters)
-        ;; Built once and shared by the checklist scopes, the page query and the count: a body search
-        ;; is the most expensive predicate of the list.
+        ;; On the list request the page query and count share this body-search predicate.
         content-where (content->where search-text date-filter-active? fulltext-min-token-length
                                       (when-not (or (str/blank? (literal-search-text search-text)) fulltext-min-token-length)
-                                        (resolve-search-ids db (:db-type context) search-text)))]
+                                        (resolve-search-ids db (:db-type context) search-text date-filter)))]
     {:db db
      :selections {:category category-selection :subject subject-selection :from from-selection :to to-selection}
      :date-filter date-filter
@@ -701,8 +706,7 @@
   "The values a column's checklist offers, annotated with :checked?, and whether the list was cut off
    at int/distinct-value-limit. A cut-off list keeps the values of the newest e-mails (see
    db/distinct-subjects). The values of the column's own selection are added when they fell off, so
-   an applied filter on a value found through the server-side search (see filter-options) is still
-   shown - and submitted again with the next Apply."
+   a value applied via the server-side search (see filter-options) is still shown when reachable."
   [db {:keys [fetch key-fn key-column sort-key]} where selection]
   (let [items (vec (fetch db where))
         truncated? (>= (count items) int/distinct-value-limit)
@@ -714,6 +718,35 @@
         all-items (if (seq extra) (vec (sort-by sort-key (concat items extra))) items)]
     {:items (annotate-checked-by all-items selection key-fn)
      :truncated? truncated?}))
+
+(defn- checklist-option [key-fn label-fn item]
+  {:value (str (key-fn item))
+   :label (str (label-fn item))
+   :checked (boolean (:checked? item))})
+
+(defn filter-checklist
+  "Load one column's initial options, scoped by the other applied filters."
+  [context parameters column]
+  (cond
+    (= column :category)
+    (let [{:keys [db selections other-where]} (filter-scope context parameters)
+          reachable (reachable-category-tokens db (other-where :category))
+          token #(or (:id %) uncategorized-token)
+          items (filter #(contains? reachable (str (token %))) (categories db))]
+      {:options (mapv (fn [category]
+                        (assoc (checklist-option token :name category)
+                               :color (or (clean-color (:color category)) default-category-color)))
+                      (annotate-checked-by items (:category selections) token))
+       :truncated false})
+
+    (contains? checklist-columns column)
+    (let [{:keys [db selections other-where]} (filter-scope context parameters)
+          {:keys [key-fn label-fn] :as spec} (get checklist-columns column)
+          {:keys [items truncated?]} (checklist-values db spec (other-where column) (get selections column))]
+      {:options (mapv (partial checklist-option key-fn label-fn) items)
+       :truncated truncated?})
+
+    :else {:options [] :truncated false}))
 
 (defn- search-needles
   "The lower-case needle, plus what it looks like in a column lowered by SQLite: its lower() folds only
@@ -731,9 +764,9 @@
 
 (defn filter-options
   "The values of the column filter column (:subject :from :to) that contain query, ignoring case,
-   scoped like that column's checklist (see fetch-emails). The page's checklist is cut off at
+   scoped like that column's initial checklist (see filter-checklist). The checklist is cut off at
    int/distinct-value-limit values; its search box asks for the values that did not fit.
-   Returns at most int/distinct-value-limit [{:value :label :checked?}], where :checked? follows
+   Returns at most int/distinct-value-limit [{:value :label :checked}], where :checked follows
    the column's applied selection."
   [context parameters column query]
   (let [{:keys [fetch key-fn label-fn search-columns] :as spec} (get checklist-columns column)
@@ -745,7 +778,7 @@
                                            variant (search-needles needle)]
                                        [:> [:instr [:lower column-name] variant] 0]))
             items (vec (fetch db (combine-wheres [(other-where column) search-where])))]
-        (mapv (fn [item] {:value (str (key-fn item)) :label (str (label-fn item)) :checked (boolean (:checked? item))})
+        (mapv (partial checklist-option key-fn label-fn)
               (annotate-checked-by items (get selections column) key-fn))))))
 
 (defn fetch-emails
@@ -754,26 +787,14 @@
    e-mail body content), :date-from, :date-to, and for each Excel-style column filter (subject,
    from, to, category) an :xxx-values/:xxx-values-exclude (or :xxx-keys/:xxx-keys-exclude, or
    :category-ids/:category-ids-exclude) pair of collections — the checklist UI submits whichever
-   one is shorter, so only one side is ever populated for a given filter.
-
-   Each column filter's checklist of possible values is scoped to what's still reachable given every
-   OTHER active filter (see other-filters-where), except the per-row category reassignment dropdown
-   (:categories in the result), which always offers every category regardless of the list's filter."
+   one is shorter for a new selection. Each checklist is loaded separately by filter-checklist.
+   The per-row category reassignment dropdown always offers every category."
   [context parameters]
-  (let [{:keys [db selections date-filter date-filter-active? content-where other-where]} (filter-scope context parameters)
+  (let [{:keys [db selections date-filter date-filter-active? content-where]} (filter-scope context parameters)
         {category-selection :category subject-selection :subject from-selection :from to-selection :to} selections
-        cat-list (annotate-checked-by (categories db) category-selection #(or (:id %) uncategorized-token))
-        reachable-categories (reachable-category-tokens db (other-where :category))
-        category-filter-options (filterv #(contains? reachable-categories (str (or (:id %) uncategorized-token))) cat-list)
-        ;; The column filters show only after "Filter" was pressed (filters=on) or while one is active.
-        ;; Their Subject/From/To checklists aggregate the whole mailbox, so they are only computed then.
+        cat-list (categories db)
         column-filter-active? (boolean (some selection-filter-active? [subject-selection from-selection to-selection category-selection]))
         show-column-filters? (or column-filter-active? (= "on" (:filters parameters)))
-        column-values (fn [column] (when show-column-filters?
-                                     (checklist-values db (get checklist-columns column) (other-where column) (get selections column))))
-        subjects (column-values :subject)
-        senders (column-values :from)
-        recipients (column-values :to)
         batch-where (batch->where (:batch parameters))
         suggestion (suggestion-parameters parameters)
         where (combine-wheres [date-filter
@@ -864,11 +885,7 @@
                   :metadata-active? metadata-active?
                   :any-filter-active? (boolean (or search-active? date-active? metadata-active? batch-active? suggestion-active?
                                                    subject-active? from-active? to-active? category-active?))}
-       :optional {:categories cat-list :category-filter-options category-filter-options
-                  :subjects (:items subjects) :senders (:items senders) :recipients (:items recipients)
-                  :subjects-truncated? (:truncated? subjects)
-                  :senders-truncated? (:truncated? senders)
-                  :recipients-truncated? (:truncated? recipients)}})))
+       :optional {:categories cat-list}})))
 
 (defn category-name-problem
   "Why a category name cannot be used, or nil when it is fine. Category names become IMAP folder names

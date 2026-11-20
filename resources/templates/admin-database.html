@@ -34,11 +34,18 @@
     </div>
   </div>
 
+  {% if migration-ready? %}
+  <p class="alert alert-success" role="status">{% t database.migration-ready %}</p>
+  {% elif migration-staged? %}
+  <p class="alert alert-info" role="status">{% t database.migration-staged %}</p>
+  {% endif %}
+
   <!-- Configure MariaDB -->
+  {% if not migration-ready? %}
   <div class="card bg-base-100 border border-base-300">
     <div class="card-body">
       <h2 class="card-title text-base">{% t database.configure %}</h2>
-      <p class="mb-3 text-sm opacity-80">{% t database.configure-help %} <code>db-config.edn</code> · <code>PLAUNA_DB_TYPE</code>, <code>PLAUNA_DB_HOST</code> …</p>
+      <p class="mb-3 text-sm opacity-80">{% t database.configure-help %}</p>
       <form action="/admin/database/config" method="post" class="flex flex-col gap-3 max-w-md">
         <fieldset class="fieldset">
           <legend class="fieldset-legend">{% t account.host %}</legend>
@@ -68,20 +75,21 @@
     </div>
   </div>
 
+  {% endif %}
+
   <!-- Migration -->
+  {% if migration-available? or migration-counts %}
   <div class="card bg-base-100 border border-base-300">
     <div class="card-body">
       <h2 class="card-title text-base">{% t database.migrate %}</h2>
       <p class="mb-3 text-sm opacity-80">{% t database.migrate-help %}</p>
-      {% if sqlite-exists %}
+      {% if migration-available? %}
       <form action="/admin/database/migrate" method="post">
         <button class="btn btn-warning btn-sm" type="submit" data-confirm="{% t database.migrate-confirm %}"
-                onclick="return confirm(this.dataset.confirm)">
+                onclick="return confirm(this.dataset.confirm)" {% if not migration-staged? %}disabled{% endif %}>
           {% t database.migrate-start %}
         </button>
       </form>
-      {% else %}
-      <p class="text-sm opacity-60">{% t database.no-sqlite %}</p>
       {% endif %}
 
       {% if migration-counts %}
@@ -90,7 +98,6 @@
         <ul class="list-disc ml-5 text-sm">
           {% for entry in migration-counts %}
           <li>{{entry.table}}: {% t database.inserted entry.inserted %}
-            {% if entry.skipped > 0 %}, <span class="text-error font-semibold">{% t database.skipped entry.skipped %}</span>{% endif %}
             ({% t database.source-rows entry.total %})</li>
           {% endfor %}
         </ul>
@@ -98,6 +105,8 @@
       {% endif %}
     </div>
   </div>
+
+  {% endif %}
 
   {% if old-sqlite %}
   <!-- Old SQLite file -->

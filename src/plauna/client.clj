@@ -1028,17 +1028,21 @@
                    first)]
     (or marked named)))
 
+(defn- trash-if-still-expired! [email trash!]
+  (db/with-email-category-lock (:message-id email)
+    #(if (db/still-expired? email) (trash!) :skipped)))
+
 (defn- trash-one!
   "Move the stored e-mail message-id from its recorded folder to the trash. Returns :trashed, :missing
    when it is not in that folder any more (the user moved or deleted it), :elsewhere when its folder
    is not the one Plauna files the category into (an archive or the sent folder that was only read),
    or :protected when protect? and the user has taken the flag away (of a copy: the flagged copies go,
-   the unflagged one stays and the e-mail counts as protected). category-folder-of returns the folder
-   of a category name."
-  [folder-named category-folder-of ^String trash-name {:keys [message-id folder protect? category]}]
+   the unflagged one stays and the e-mail counts as protected). :skipped means the stored e-mail no
+   longer matches the candidate. category-folder-of returns the folder of a category name."
+  [folder-named category-folder-of ^String trash-name {:keys [message-id folder protect? category] :as email}]
   (cond
     (same-folder-name? folder trash-name)
-    (do (db/mark-email-expired! message-id trash-name) :trashed)
+    (trash-if-still-expired! email #(do (db/mark-email-expired! message-id trash-name) :trashed))
 
     (not (same-folder-name? folder (category-folder-of category)))
     :elsewhere
@@ -1053,10 +1057,17 @@
       (cond
         (nil? found) :missing
         (empty? to-trash) :protected
-        (not (move-found-messages! source (folder-named trash-name) to-trash)) :failed
-        ;; A kept copy is still in the category folder: the record keeps pointing there.
-        kept? :protected
-        :else (do (db/mark-email-expired! message-id trash-name) :trashed)))))
+        :else
+        (let [target (folder-named trash-name)]
+          ;; Allow category saves during IMAP lookups. Check again just before the move, with the
+          ;; same message lock that category saves use.
+          (trash-if-still-expired! email
+            (fn []
+              (cond
+                (not (move-found-messages! source target to-trash)) :failed
+                ;; A kept copy is still in the category folder: the record keeps pointing there.
+                kept? :protected
+                :else (do (db/mark-email-expired! message-id trash-name) :trashed)))))))))
 
 (defn- on-connection!
   "Call (f store folder-named release!) on a dedicated Store of connection id for a non-empty list of its
@@ -1108,11 +1119,10 @@
                       (t/log! {:level :warn :error e} ["Could not close the folder" folder]))))))))
 
 (defn trash-expired-emails!
-  "Move the expired e-mails of one connection ([{:message-id :folder :category :protect?}], see
-   db/expired-emails) to its trash. Only e-mails in the folder Plauna files their category into are
-   moved; with :protect? an e-mail whose flag the user removed stays. Returns the counts {:trashed
-   :missing :elsewhere :protected :failed :offline}; {:no-trash n} when the account has no trash
-   folder, so nothing is deleted at all."
+  "Move retention candidates of one connection to its trash. Each candidate carries :message-id,
+   :folder, :connection-id, :category, :category-id, :cutoff and :protect?. A candidate must still be
+   expired in its category's folder at the time of the move. With :protect?, unflagged copies stay.
+   Returns counts for :trashed, :missing, :elsewhere, :protected, :skipped, :failed, :offline or :no-trash."
   [^String id emails]
   (on-connection! id emails
                   (fn [store folder-named release!]

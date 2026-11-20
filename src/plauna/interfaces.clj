@@ -1,10 +1,9 @@
 (ns plauna.interfaces)
 
 (def distinct-value-limit
-  "Cap the Subject/From/To filter dropdowns to this many distinct values. They're rendered as
-   checkboxes in the page, so an unbounded list could mean tens of thousands of DOM nodes on a large
-   mailbox. A list of exactly this length is treated as cut off: its search box then also asks the
-   server (see plauna.application/filter-options), so every value stays reachable."
+  "Cap the initial Subject/From/To filter options to this many distinct values. A list of exactly
+   this length is treated as cut off: its search box then also asks the server (see
+   plauna.application/filter-options), so every value stays reachable."
   500)
 
 (defprotocol DB
@@ -35,7 +34,7 @@
   (fetch-category-folder-watermark [this connection-id folder] "How far the category folder scan has read a folder: {:uid-validity :last-uid}, or nil when it was never scanned.")
   (save-category-folder-watermark [this connection-id folder uid-validity last-uid] "Remember the highest UID of a category folder the scan has handled, together with the folder's UIDVALIDITY.")
   (fetch-parse-batch [this id] "Get one folder parse run by id, or nil.")
-  (fetch-content-match-ids [this search-text] "The message ids whose body content contains search-text literally (used to resolve a body search once per page instead of once per statement). nil when the lookup is not available.")
+  (fetch-content-match-ids [this search-text date-where] "The message ids whose body content contains search-text literally, among the e-mails matching date-where (a where-clause on headers.date; nil for all) (used to resolve a body search once per page instead of once per statement). nil when the lookup is not available.")
   (save-email [this email]))
 
 (defprotocol EmailClient

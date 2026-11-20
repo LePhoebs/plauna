@@ -38,6 +38,7 @@
            [java.time Duration Instant LocalTime ZonedDateTime ZoneId]
            [java.util UUID]
            [java.util.concurrent ExecutorService Executors ScheduledExecutorService ThreadFactory TimeUnit]
+           [java.util.concurrent.locks ReentrantLock]
            [org.eclipse.jetty.server Server]
            [org.eclipse.jetty.util.thread QueuedThreadPool]))
 
@@ -152,13 +153,15 @@
   ([params] (save-metadata-form params true))
   ([params sync-flags?]
    (let [transformed (flatten-map params)
-         changes (mapv (fn [x]
-                         (let [request (params->update-request x)
-                               old-category-id (:category-id (db/email-category-state (:message-id x)))]
-                           (db/update-metadata (:message-id x) (:category-id request) (:category-confidence request) (:language request) (:language-confidence request))
-                           (when (not= old-category-id (:category-id request))
-                             (db/category-changed! (:message-id x)))
-                           {:message-id (:message-id x) :old-category-id old-category-id :new-category-id (:category-id request)}))
+         changes (mapv (fn [{:keys [message-id] :as fields}]
+                         (let [{:keys [category-id category-confidence language language-confidence]} (params->update-request fields)]
+                           (db/with-email-category-lock message-id
+                             (fn []
+                               (let [old-category-id (:category-id (db/email-category-state message-id))]
+                                 (db/update-metadata message-id category-id category-confidence language language-confidence)
+                                 (when (not= old-category-id category-id)
+                                   (db/category-changed! message-id))
+                                 {:message-id message-id :old-category-id old-category-id :new-category-id category-id})))))
                        transformed)]
      (when sync-flags? (sync-flags! changes)))))
 
@@ -403,6 +406,8 @@
 (defn- training-tokens-for [emails]
   (cached-classification-tokens emails #(swap! training-progress update :tokens-computed (fnil + 0) %)))
 
+(def ^:private training-page-size 200)
+
 (defn write-all-categorized-emails-to-training-files []
   (files/delete-files-with-type :train)
   (let [languages (languages-to-use-in-training)]
@@ -411,10 +416,8 @@
                                 :training-languages (vec languages)})
     (doseq [language languages
             ;; Bodies are not loaded with the page: cached tokens make them unnecessary for most e-mails.
-            :let [entity-query {:entity :enriched-email :page {:size 200 :page 1} :with-bodies false}
-                  ;; A stable order: LIMIT/OFFSET pages without one may skip or repeat e-mails.
-                  sql-query {:where [:and [:<> :category nil] [:= :language language]]
-                             :order-by [[:headers.message-id :asc]]}
+            :let [entity-query {:entity :enriched-email :with-bodies false}
+                  where [:and [:<> :category nil] [:= :language language]]
                   write-func (fn [emails]
                                (let [tokens (training-tokens-for emails)
                                      lines (analysis/format-training-lines
@@ -422,7 +425,16 @@
                                  (when (seq lines)
                                    (files/write-to-training-file language lines)))
                                (swap! training-progress update :emails-written (fnil + 0) (count emails)))]]
-      (core-email/iterate-over-all-pages db/fetch-data write-func entity-query sql-query false))))
+      ;; Keyset pages by message id (like the scoring job): an e-mail that loses its category while
+      ;; the run reads cannot shift later e-mails past an OFFSET, and no page counts the total again.
+      (loop [after nil]
+        (let [emails (db/fetch-data entity-query {:where (if after [:and where [:> :headers.message-id after]] where)
+                                                  :order-by [[:headers.message-id :asc]]
+                                                  :limit training-page-size})]
+          (when (seq emails)
+            (write-func emails)
+            (when (= training-page-size (count emails))
+              (recur (-> emails last :header :message-id)))))))))
 
 (defn- category-label-name
   "Human-readable name for a training label (a category id; legacy files may hold names)."
@@ -1041,9 +1053,10 @@
       (doto (Thread. ^Runnable runnable "plauna-retention-scheduler")
         (.setDaemon true)))))
 
-(defn retention-summary-text [{:keys [trashed protected missing elsewhere failed offline no-trash]}]
+(defn retention-summary-text [{:keys [trashed protected skipped missing elsewhere failed offline no-trash]}]
   (st/join ", " (remove nil? [(str (or trashed 0) " moved to the trash")
                              (when (pos? (or protected 0)) (str protected " kept because their flag was removed"))
+                             (when (pos? (or skipped 0)) (str skipped " kept because their category, location or expiry changed"))
                              (when (pos? (or elsewhere 0)) (str elsewhere " kept because they are not in their category's folder"))
                              (when (pos? (or missing 0)) (str missing " no longer in their folder"))
                              (when (pos? (or offline 0)) (str offline " waiting for a disconnected account"))
@@ -1063,14 +1076,15 @@
             expired (into []
                           (mapcat (fn [{:keys [id name retention_days flag_color]}]
                                     (when-let [days (app/clean-retention-days retention_days)]
-                                      (let [protect? (some? (flags/valid-color flag_color))]
-                                        (map #(assoc % :protect? protect? :category name)
-                                             (db/expired-emails id (- now (* 86400 (long days)))))))))
+                                      (let [cutoff (- now (* 86400 (long days)))
+                                            protect? (some? (flags/valid-color flag_color))]
+                                        (map #(assoc % :protect? protect? :category name :category-id id :cutoff cutoff)
+                                             (db/expired-emails id cutoff))))))
                           (db/get-categories))
             ;; One dedicated connection per account for the e-mails of every category.
             totals (per-connection expired client/trash-expired-emails!)]
         ;; E-mails that are kept stay in the list and are counted on every run: only report real work.
-        (if (some pos? (vals (select-keys totals [:trashed :failed :no-trash])))
+        (if (some pos? (vals (select-keys totals [:trashed :skipped :failed :no-trash])))
           (t/log! :info ["Retention run:" (retention-summary-text totals)])
           (t/log! :debug "Retention run: no expired e-mails."))
         totals)
@@ -1106,6 +1120,8 @@
         (t/log! :warn "The retention run did not finish within 5 seconds; stopping it.")
         (.shutdownNow executor)))))
 
+(declare call-while-running!)
+
 (defn start-manual-retention!
   "Run the retention now on a background thread and report the result as a toast. Returns false when
    a run is already in progress."
@@ -1113,7 +1129,7 @@
   (if @retention-running
     false
     (do (async/thread
-          (let [totals (run-retention!)]
+          (let [totals (call-while-running! run-retention! (constantly nil))]
             (cond (nil? totals) (add-to-messages (message :info :msg.another-clean-up-was-already-running))
                   (:error totals) (add-to-messages (message :alert :msg.the-clean-up-failed-please-see))
                   :else (add-to-messages {:type :success :content (str "Clean-up finished: " (retention-summary-text totals) ".")}))))
@@ -1486,13 +1502,30 @@
            (t/log! {:level :error :error e} "Could not delete the old SQLite database.")
            {:type "error" :text (str "Could not delete the SQLite file: " (.getMessage e))}))))
 
+(defn- migration-ready-to-restart? []
+  (and (= :sqlite (db/db-type)) (db-cfg/verified-migration?)))
+
+(defn- configured-mariadb []
+  (or (db-cfg/migration-target)
+      (let [cfg (db-cfg/load-config)]
+        (if (= :mariadb (:type cfg)) cfg
+            (select-keys (db-cfg/read-file) [:ssl-mode :startup-timeout-seconds])))))
+
+(defn- database-form-config [{:keys [host port name user password]} existing]
+  (merge (select-keys existing [:ssl-mode :startup-timeout-seconds])
+         {:type :mariadb :host host :port (mariadb-port port) :name name :user user
+          :password (keep-existing-when-blank password (:password existing ""))}))
+
 (defn- render-database-page [extra]
-  (let [cfg (db-cfg/load-config)]
+  (let [ready? (migration-ready-to-restart?)
+        staged? (some? (db-cfg/migration-target))]
     (success-html-with-body
      (markup/page "admin-database.html"
                          (merge {:db-status (database-status)
-                                 :saved-config (when (= :mariadb (:type cfg)) (dissoc cfg :password))
-                                 :sqlite-exists (sqlite-file-exists?)
+                                 :saved-config (dissoc (configured-mariadb) :password)
+                                 :migration-ready? ready?
+                                 :migration-staged? staged?
+                                 :migration-available? (and (= :sqlite (db/db-type)) (sqlite-file-exists?) (not ready?))
                                  :old-sqlite (old-sqlite-info)
                                  :sqlite-delete-confirmation sqlite-delete-confirmation
                                  :header "Database"
@@ -1832,6 +1865,19 @@
   ;; restart that switches databases, or it would be missing on MariaDB.
   (atom false))
 
+(defonce ^:private admitted-work (atom 0))
+
+(defn call-while-running!
+  "Admit work that must finish before a migration can take its SQLite snapshot."
+  [work paused]
+  (if (locking maintenance?
+        (when-not @maintenance?
+          (swap! admitted-work inc)
+          true))
+    (try (work)
+         (finally (swap! admitted-work dec)))
+    (paused)))
+
 (defn in-maintenance?
   "True once Plauna paused for the SQLite → MariaDB copy (see enter-maintenance!)."
   []
@@ -1855,20 +1901,22 @@
   "How long the pause before the copy waits for running work to finish."
   (* 120 1000))
 
+(defn- await-work! [pending wait-millis poll-millis]
+  (let [deadline (+ (System/currentTimeMillis) (long wait-millis))]
+    (loop []
+      (let [busy (pending)]
+        (cond
+          (empty? busy) true
+          (> (System/currentTimeMillis) deadline)
+          (throw (ex-info (str "Plauna could not pause: still running after " (quot (long wait-millis) 1000) " s: " (st/join ", " busy) ". Nothing was copied.")
+                          {:busy busy}))
+          :else (do (Thread/sleep (long poll-millis)) (recur)))))))
+
 (defn await-no-writers!
-  "Wait until running-writers is empty, checking every poll-millis for at most wait-millis. Throws when
-   something is still writing then: the copy must not start while SQLite still changes."
+  "Wait for in-progress background writers to finish before copying."
   ([] (await-no-writers! maintenance-wait-millis 500))
   ([wait-millis poll-millis]
-   (let [deadline (+ (System/currentTimeMillis) (long wait-millis))]
-     (loop []
-       (let [busy (running-writers)]
-         (cond
-           (empty? busy) true
-           (> (System/currentTimeMillis) deadline)
-           (throw (ex-info (str "Plauna could not pause: still running after " (quot (long wait-millis) 1000) " s: " (st/join ", " busy) ". Nothing was copied.")
-                           {:busy busy}))
-           :else (do (Thread/sleep (long poll-millis)) (recur))))))))
+   (await-work! running-writers wait-millis poll-millis)))
 
 (defn- enter-maintenance!
   "Pause everything that writes to SQLite, then confirm that nothing does any more:
@@ -1883,8 +1931,11 @@
      migration, so nothing new is queued after it.
    Throws when the work does not end in time: the copy is not started, and Plauna stays paused."
   []
-  (reset! maintenance? true)
+  (locking maintenance? (reset! maintenance? true))
   (t/log! :warn "Entering maintenance for the SQLite → MariaDB copy: Plauna stays paused until it is restarted.")
+  ;; Drain admitted HTTP requests and connection retries before stopping the jobs they may start.
+  (await-work! #(when (pos? @admitted-work) ["a web request or connection retry"])
+               maintenance-wait-millis 100)
   (app/stop-bulk-work!)
   (doseq [[label stop!] [["automatic training" stop-training-scheduler!]
                          ["retention" stop-retention-scheduler!]
@@ -1905,6 +1956,12 @@
 
 (declare public-path?)
 
+(defn- maintenance-exempt? [{:keys [uri request-method]}]
+  (or (and (= "/admin/database" uri) (= :get request-method))
+      (contains? #{"/admin/database/config" "/admin/database/test" "/admin/database/migrate"
+                   "/admin/database/delete-sqlite" "/logout"} uri)
+      (and (not= "/oauth2/callback" uri) (public-path? (str uri)))))
+
 (defn wrap-maintenance
   "While maintenance? is set, only the database page, the login and logout and the static files answer;
    every other request gets 503. An allowlist and not a list of writing routes: some pages write while
@@ -1912,14 +1969,37 @@
    such write would be missing on MariaDB."
   [handler]
   (fn [request]
-    (let [uri (str (:uri request))]
-      (if (and @maintenance?
-               (not (st/starts-with? uri "/admin/database"))
-               (not= "/logout" uri)
-               (or (= "/oauth2/callback" uri) (not (public-path? uri))))
-        {:status 503 :headers html-headers
-         :body "<p>Plauna is paused for the switch to MariaDB. Save the database configuration and restart Plauna to continue.</p><p><a href=\"/admin/database\">Database settings</a></p>"}
-        (handler request)))))
+    (if (maintenance-exempt? request)
+      (handler request)
+      (call-while-running! #(handler request)
+                           (fn [] {:status 503 :headers html-headers
+                                   :body "<p>Plauna is paused for the MariaDB migration.</p><p><a href=\"/admin/database\">Database settings</a></p>"})))))
+
+(defonce ^:private ^ReentrantLock database-operation-lock (ReentrantLock.))
+
+(defn- with-database-operation! [work]
+  (if (.tryLock database-operation-lock)
+    (try (work)
+         (finally (.unlock database-operation-lock)))
+    (render-database-page {:message {:type "error" :text "A database operation is already running."}})))
+
+(defn- migrate-database! []
+  (let [busy (running-writers)]
+    (cond
+      (migration-ready-to-restart?)
+      {:ok false :error "The copy was verified. Restart Plauna to use MariaDB."}
+
+      (seq busy)
+      {:ok false :error (str "Please wait until this has finished: " (st/join ", " busy) ".")}
+
+      ;; A paused attempt can be retried while it still owns the event bus.
+      (not (or (claim-event-bus-job! :migration)
+               (and @maintenance? (= :migration @event-bus-job))))
+      {:ok false :error (:content event-bus-busy-message)}
+
+      :else
+      (try (db-mig/migrate! enter-maintenance!)
+           (finally (when-not @maintenance? (release-event-bus-job!)))))))
 
 (defn make-routes [context]
   (comp/routes
@@ -1987,34 +2067,30 @@
      (render-database-page {}))
 
    (comp/POST "/admin/database/config" request
-     (let [{:keys [host port name user password]} (:params request)
-           existing (db-cfg/load-config)
-           ;; The form edits only the connection; settings made in db-config.edn by hand (:ssl-mode,
-           ;; :startup-timeout-seconds) must survive a save.
-           cfg (merge (or (db-cfg/read-file) {})
-                      {:type     :mariadb
-                       :host     host
-                       :port     (mariadb-port port)
-                       :name     name
-                       :user     user
-                       :password (if (st/blank? password) (:password existing "") password)})]
-       (if (database-password-redirected? (:params request) existing)
-         ;; Show what was entered (without the password), so only the password has to be added.
-         (render-database-page {:saved-config (merge (dissoc existing :password) (select-keys (:params request) [:host :port :name :user]))
-                                :message {:type "error" :text (:body secret-redirected-response)}})
-         (do (db-cfg/save-config! cfg)
-             (redirect "/admin/database?saved=1")))))
+     (with-database-operation!
+       (fn []
+         (let [params (:params request)
+               existing (configured-mariadb)
+               cfg (database-form-config params existing)]
+           (cond
+             (migration-ready-to-restart?)
+             (render-database-page {:message {:type "error" :text "The copy was verified. Restart Plauna to use MariaDB."}})
+
+             (database-password-redirected? params existing)
+             (render-database-page {:saved-config (dissoc cfg :password)
+                                    :message {:type "error" :text (:body secret-redirected-response)}})
+
+             :else
+             (do (if (= :sqlite (db/db-type))
+                   (db-cfg/save-migration-target! cfg)
+                   (db-cfg/save-config! cfg))
+                 (redirect "/admin/database?saved=1")))))))
 
    (comp/POST "/admin/database/test" request
-     (let [{:keys [host port name user password]} (:params request)
-           existing (db-cfg/load-config)
-           cfg {:host     host
-                :port     (mariadb-port port)
-                :name     name
-                :user     user
-                :password (if (st/blank? password) (:password existing "") password)
-                :ssl-mode (:ssl-mode existing)}
-           result (if (database-password-redirected? (:params request) existing)
+     (let [params (:params request)
+           existing (configured-mariadb)
+           cfg (database-form-config params existing)
+           result (if (database-password-redirected? params existing)
                     {:ok false :error (:body secret-redirected-response)}
                     (db-mig/test-connection! cfg))]
        (render-database-page {:saved-config (dissoc existing :password)
@@ -2023,35 +2099,15 @@
                                          {:type "error"   :text (str "Connection failed: " (:error result))})})))
 
    (comp/POST "/admin/database/migrate" {}
-     (let [busy (running-writers)
-           result (cond
-                    ;; Refused before anything is paused: a refused attempt changes nothing.
-                    (seq busy)
-                    {:ok false :error (str "Please wait until this has finished: " (st/join ", " busy) ".")}
-
-                    ;; A pause that already began (an attempt that stopped before copying) keeps the bus
-                    ;; job; the next attempt may go on with it.
-                    (not (or (claim-event-bus-job! :migration)
-                             (and @maintenance? (= :migration @event-bus-job))))
-                    {:ok false :error (:content event-bus-busy-message)}
-
-                    :else
-                    (try (db-mig/migrate! enter-maintenance!)
-                         ;; Only a pause that really began keeps the bus job (no import or re-detection
-                         ;; before the restart); a refusal before it - MariaDB not empty or unreachable -
-                         ;; gives it back.
-                         (finally (when-not @maintenance? (release-event-bus-job!)))))]
-       (render-database-page {:saved-config (dissoc (db-cfg/load-config) :password)
-                              :message (cond
-                                         (not (:ok result))
-                                         {:type "error" :text (str "Migration failed: " (:error result)
-                                                                   (when @maintenance? " Plauna is paused until it is restarted."))}
-                                         (pos? (:skipped-total result 0))
-                                         {:type "error" :text (str "Migration finished with " (:skipped-total result) " skipped row(s) — check the logs for details. Do not restart until the issue is resolved.")}
-                                         :else
-                                         {:type "success" :text "Migration complete with no losses. Plauna is paused so nothing is written to SQLite any more: save the configuration above and restart Plauna to switch to MariaDB."})
-                              :migration-counts (when (:ok result)
-                                                  (map (fn [[t v]] {:table t :inserted (:inserted v) :skipped (:skipped v) :total (:total v)}) (:counts result)))})))
+     (with-database-operation!
+       (fn []
+         (let [{:keys [ok counts error]} (migrate-database!)]
+           (render-database-page
+            (if ok
+              {:migration-counts (mapv #(assoc (get counts %) :table %) db-mig/migration-order)}
+              {:message {:type "error"
+                         :text (str "Migration failed: " error
+                                    (when @maintenance? " Restart Plauna to resume using SQLite."))}}))))))
 
    (comp/POST "/admin/database/delete-sqlite" request
      (render-database-page {:message (delete-old-sqlite! (get-in request [:params :confirmation]))}))
@@ -2400,14 +2456,18 @@
       :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
       :body (generate-string (scoring-status))})
 
-   ;; The search box of a cut-off Subject/From/To checklist: the values that did not fit into the page.
+   ;; Load one checklist when opened, or search beyond its initial options when q is present.
    ;; Declared before /emails/:id, which would otherwise take "filter-options" for a message id.
    (comp/GET "/emails/filter-options" {params :params}
      (let [parse-fn (template->request-parameters emails-template)
-           column (get {"subject" :subject "from" :from "to" :to} (:column params))]
+           column (get {"subject" :subject "from" :from "to" :to "category" :category} (:column params))
+           parameters (parse-fn params)
+           options (if (contains? params :q)
+                     (app/filter-options context parameters column (:q params))
+                     (app/filter-checklist context parameters column))]
        {:status 200
         :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
-        :body (generate-string (app/filter-options context (parse-fn params) column (:q params)))}))
+        :body (generate-string options)}))
 
    (comp/POST "/admin/connections/:id/folders/move" request
      (let [id (:id (:route-params request))
@@ -2868,6 +2928,9 @@
       (let [jetty (jetty/run-jetty (fn [req] (new-app req))
                                    {:port        port
                                     :join?       false
+                                    ;; Column filters travel in the URL: a large selection (hundreds of
+                                    ;; senders) exceeds Jetty's default 8 KB and fails with HTTP 414.
+                                    :request-header-size 65536
                                     :configurator (fn [^Server s]
                                                     (.setVirtualThreadsExecutor
                                                      ^QueuedThreadPool (.getThreadPool s)

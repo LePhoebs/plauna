@@ -580,6 +580,25 @@
     {:yearly  [:strftime "%Y" [:datetime :date "unixepoch"]]
      :monthly [:strftime "%Y-%m" [:datetime :date "unixepoch"]]}))
 
+(defonce ^:private email-category-locks (atom {}))
+
+(defn with-email-category-lock
+  "Serialize category saves and the final retention check and move for the same message.
+   Keep a lock only while it has a holder or waiters."
+  [message-id f]
+  (let [locks (swap! email-category-locks update message-id
+                     (fn [{:keys [lock users]}]
+                       {:lock (or lock (Object.)) :users (inc (or users 0))}))
+        lock (get-in locks [message-id :lock])]
+    (try
+      (locking lock (f))
+      (finally
+        (swap! email-category-locks
+               (fn [active]
+                 (if (= 1 (get-in active [message-id :users]))
+                   (dissoc active message-id)
+                   (update-in active [message-id :users] dec))))))))
+
 (defn update-metadata [message_id category cat-confidence language lang-confidence]
   (if (mariadb?)
     (jdbc/execute! (ds)
@@ -616,16 +635,18 @@
    the e-mail's retention starts anew (categorized_at) and a retention mark from the previous category
    is cleared (see category-changed!)."
   [message_id category confidence]
-  (if (mariadb?)
-    (jdbc/execute! (ds)
-      ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL"
-       message_id category confidence])
-    (jdbc/execute! (ds) (-> (insert-into :metadata)
-                            (values [{:message_id message_id :category category :category_modified (sql-now) :category_confidence confidence
-                                      :categorized_at (epoch-seconds) :expired_at nil}])
-                            (upsert (-> (on-conflict :message_id)
-                                        (do-update-set :category :category_modified :category_confidence :categorized_at :expired_at)))
-                            (honey/format)))))
+  (with-email-category-lock message_id
+    (fn []
+      (if (mariadb?)
+        (jdbc/execute! (ds)
+          ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL"
+           message_id category confidence])
+        (jdbc/execute! (ds) (-> (insert-into :metadata)
+                                (values [{:message_id message_id :category category :category_modified (sql-now) :category_confidence confidence
+                                          :categorized_at (epoch-seconds) :expired_at nil}])
+                                (upsert (-> (on-conflict :message_id)
+                                            (do-update-set :category :category_modified :category_confidence :categorized_at :expired_at)))
+                                (honey/format)))))))
 
 (defn update-metadata-language [message_id language confidence]
   (if (mariadb?)
@@ -791,12 +812,19 @@
 (defn content-match-message-ids
   "The message ids whose body content contains search-text literally: the SQLite body search, resolved
    once so the e-mail list's statements can inline the ids instead of each rescanning every body."
-  [search-text]
-  (mapv :message-id
-        (jdbc/execute! (ds) (honey/format {:select-distinct [:message-id]
-                                           :from [:bodies]
-                                           :where (sql/like-contains :content search-text)})
-                       builder-function-kebab)))
+  ([search-text] (content-match-message-ids search-text nil))
+  ([search-text date-where]
+   (mapv :message-id
+         (jdbc/execute! (ds) (honey/format (if date-where
+                                             ;; The date range first: a narrow range must not scan every body.
+                                             {:select-distinct [[:bodies.message-id :message-id]]
+                                              :from [:bodies]
+                                              :join [:headers [:= :headers.message-id :bodies.message-id]]
+                                              :where [:and date-where (sql/like-contains :bodies.content search-text)]}
+                                             {:select-distinct [:message-id]
+                                              :from [:bodies]
+                                              :where (sql/like-contains :content search-text)}))
+                        builder-function-kebab))))
 
 (defn parse-batch [id]
   (jdbc/execute-one! (ds) (honey/format {:select [:*] :from [:parse-batches] :where [:= :id id]}) builder-function-kebab))
@@ -1048,24 +1076,37 @@
                                               :flag_color flag-color :retention_days retention-days}
                                      :where  [:= :id id]})))
 
+(def ^:private retention-date [:coalesce :metadata.categorized-at :headers.date])
+
+(defn- expired-email-query [category-id cutoff]
+  {:from :metadata
+   :join [:headers [:= :headers.message-id :metadata.message-id]]
+   :where [:and [:= :metadata.category category-id]
+           ;; Older rows without categorized_at use the e-mail's date.
+           [:< retention-date cutoff]
+           [:= :metadata.expired-at nil]
+           [:<> :metadata.folder nil]
+           [:<> :metadata.connection-id nil]]})
+
 (defn expired-emails
   "The stored e-mails of a category that got it before cutoff (epoch seconds; see category-changed!) and
    that Plauna has not moved to the trash yet and whose location is known:
    [{:message-id :folder :connection-id}], oldest first.
    E-mails without a recorded folder or account are left out: Plauna cannot tell where they are."
   [category-id cutoff]
-  (jdbc/execute! (ds) (honey/format {:select [:metadata.message-id :metadata.folder :metadata.connection-id]
-                                     :from :metadata
-                                     :join [:headers [:= :headers.message-id :metadata.message-id]]
-                                     :where [:and [:= :metadata.category category-id]
-                                             ;; From when it got the category; for rows saved before that column
-                                             ;; existed, from the e-mail's date.
-                                             [:< [:coalesce :metadata.categorized-at :headers.date] cutoff]
-                                             [:= :metadata.expired-at nil]
-                                             [:<> :metadata.folder nil]
-                                             [:<> :metadata.connection-id nil]]
-                                     :order-by [[[:coalesce :metadata.categorized-at :headers.date] :asc]]})
+  (jdbc/execute! (ds) (honey/format (assoc (expired-email-query category-id cutoff)
+                                         :select [:metadata.message-id :metadata.folder :metadata.connection-id]
+                                         :order-by [[retention-date :asc]]))
                  builder-function-kebab))
+
+(defn still-expired?
+  "Check that the selected candidate is still expired in the same category, account and folder."
+  [{:keys [message-id category-id cutoff connection-id folder]}]
+  (let [sql (honey/format (-> (expired-email-query category-id cutoff)
+                              (assoc :select [:metadata.folder :metadata.connection-id])
+                              (update :where conj [:= :metadata.message-id message-id])))
+        current (jdbc/execute-one! (ds) sql builder-function-kebab)]
+    (= {:folder folder :connection-id connection-id} current)))
 
 (defn mark-email-expired!
   "Record that an e-mail was moved to the trash folder because its category's retention ran out."
@@ -1522,7 +1563,7 @@
   (fetch-category-folder-watermark [_ connection-id folder] (category-folder-watermark connection-id folder))
   (save-category-folder-watermark [_ connection-id folder uid-validity last-uid] (save-category-folder-watermark! connection-id folder uid-validity last-uid))
   (fetch-parse-batch [_ id] (parse-batch id))
-  (fetch-content-match-ids [_ search-text] (content-match-message-ids search-text))
+  (fetch-content-match-ids [_ search-text date-where] (content-match-message-ids search-text date-where))
   (save-email [_ email]
     ;; One transaction per email, and failures propagate: a partially-saved email whose header
     ;; already exists would otherwise be skipped by every future backfill (see save-emails-in-buffer).

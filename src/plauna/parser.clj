@@ -89,10 +89,22 @@
         results (conj bodies (mapv #(parse-body message-id bodies %) body-parts))]
     results))
 
+(defn- as-embedded-part
+  "A part of a message attached to the e-mail (message/rfc822, e.g. a forwarded .eml): it belongs to
+   that attachment, so it is marked as one and never chosen as the e-mail's own text."
+  [part]
+  (assoc part :content-disposition "attachment"))
+
 (defmethod parse-body BodyPart [message-id bodies ^BodyPart body-part]
   (let [body (.getBody body-part)]
-    (if (or (instance? MultipartImpl body) (instance? MessageImpl body))
+    (cond
+      (instance? MessageImpl body)
+      (conj bodies (mapv as-embedded-part (flatten (parse-body message-id [] body))))
+
+      (instance? MultipartImpl body)
       (parse-body message-id bodies body)
+
+      :else
       (conj bodies
             {:mime-type (.getMimeType body-part)
              :charset (.getCharset body-part)

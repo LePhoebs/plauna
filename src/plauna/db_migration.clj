@@ -1,13 +1,9 @@
 (ns plauna.db-migration
-  "One-shot data migration from a SQLite file to a configured MariaDB database.
-   Reads from SQLite directly (regardless of the current active datasource), runs
-   Flyway on the target MariaDB to create the schema, then copies every table in
-   FK-safe order using ON DUPLICATE KEY UPDATE col = col, so a row that is there already is skipped.
-   It only runs into a MariaDB database without e-mails (see migrate!): an interrupted copy is not
-   resumed - empty the database and start again.
-   Rows are streamed from SQLite and inserted in chunks: a whole table (the bodies of every
-   e-mail!) is never held in memory, and one statement carries many rows instead of one."
-  (:require [clojure.string :as string]
+  "Copy SQLite into a staged, empty MariaDB database and publish the new startup configuration.
+   Flyway prepares the schema first. The data copy and row counts run in one InnoDB transaction,
+   with rows streamed from a single SQLite snapshot and inserted in chunks."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as string]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs :refer [as-unqualified-lower-maps]]
             [plauna.core.email :as core-email]
@@ -59,15 +55,12 @@
                         (into-array String ["classpath:db/migration/mariadb"]))))))
 
 (defn insert-sql
-  "A multi-row INSERT for table with the given columns. `col = col` on a duplicate key is a true no-op:
-   the row is not mutated, but non-duplicate errors (type mismatch, FK violation) still propagate so
-   integrity is enforced."
+  "Insert a batch. A duplicate key or rejected row aborts the transaction."
   [table cols row-count]
   (let [placeholders (str "(" (string/join ", " (repeat (count cols) "?")) ")")]
     (str "INSERT INTO " table
          " (" (string/join ", " cols) ")"
-         " VALUES " (string/join ", " (repeat row-count placeholders))
-         " ON DUPLICATE KEY UPDATE " (first cols) " = " (first cols))))
+         " VALUES " (string/join ", " (repeat row-count placeholders)))))
 
 (defn row-values
   "The values of row for cols. A Message-ID that SQLite stored with non-ASCII characters (before
@@ -90,19 +83,6 @@
   (eduction (map (fn [row] (rs/datafiable-row row ds source-row-options)))
             (jdbc/plan ds [(str "SELECT * FROM " table)] source-row-options)))
 
-(defn- insert-rows!
-  "Insert rows (all with the same columns) with one statement. When that fails, fall back to one
-   statement per row so a single rejected row is logged and skipped instead of the whole chunk."
-  [dst-ds table cols rows]
-  (try
-    (jdbc/execute! dst-ds (into [(insert-sql table cols (count rows))] (mapcat #(row-values cols %) rows)))
-    (catch Exception e
-      (if (= 1 (count rows))
-        (t/log! :warn ["Failed row in" table ":" (.getMessage e)])
-        (do (t/log! :warn ["A chunk of" (count rows) "rows of" table "was rejected (" (.getMessage e) "); inserting them one by one."])
-            (doseq [row rows]
-              (insert-rows! dst-ds table cols [row])))))))
-
 (defn- table-count [ds table]
   (long (or (:count (jdbc/execute-one! ds [(str "SELECT COUNT(*) AS count FROM " table)] {:builder-fn as-unqualified-lower-maps})) 0)))
 
@@ -117,63 +97,83 @@
   (reduce + 0 (map #(count (str %)) (vals row))))
 
 (defn- migrate-table!
-  "Stream every row of table from SQLite into MariaDB. Returns {:total :inserted :skipped}; inserted is
-   measured as the growth of the destination table, so re-runs report duplicates as skipped."
-  [src-ds ^HikariDataSource dst-ds table]
+  "Stream one source table into the empty destination and verify its row count."
+  [src dst table]
   (t/log! :info ["Migrating" table])
-  (let [before (table-count dst-ds table)
-        total (atom 0)
+  (let [total (volatile! 0)
         flush! (fn [rows]
                  (when (seq rows)
-                   (insert-rows! dst-ds table (map name (keys (first rows))) rows)))
+                   (let [cols (map name (keys (first rows)))]
+                     (jdbc/execute! dst (into [(insert-sql table cols (count rows))]
+                                              (mapcat #(row-values cols %) rows))))))
         pending (reduce (fn [{:keys [rows chars]} m]
                           (let [rows (conj rows m)
                                 chars (+ chars (row-chars m))]
-                            (swap! total inc)
+                            (vswap! total inc)
                             (if (or (>= (count rows) insert-batch-rows) (>= chars insert-batch-chars))
                               (do (flush! rows) {:rows [] :chars 0})
                               {:rows rows :chars chars})))
                         {:rows [] :chars 0}
-                        (source-rows src-ds table))]
+                        (source-rows src table))]
     (flush! (:rows pending))
-    (let [n @total
-          inserted (max 0 (- (table-count dst-ds table) before))
-          skipped (max 0 (- n inserted))]
-      (if (pos? skipped)
-        (t/log! :warn ["Table" table ":" skipped "of" n "rows were skipped (duplicates or errors). Inserted:" inserted])
-        (t/log! :info ["Table" table ":" inserted "of" n "rows inserted."]))
-      {:total n :inserted inserted :skipped skipped})))
+    (let [inserted (table-count dst table)]
+      (when-not (= @total inserted)
+        (throw (ex-info (str "Row count verification failed for " table ": expected " @total ", found " inserted ".")
+                        {:table table :source-count @total :target-count inserted})))
+      {:total @total :inserted inserted})))
+
+(defn- require-empty-target! [dst]
+  (when-let [table (some (fn [table]
+                           (when (jdbc/execute-one! dst [(str "SELECT 1 FROM " table " LIMIT 1")])
+                             table))
+                         migration-order)]
+    (throw (ex-info (str "MariaDB already contains data in " table ". Use an empty database for the copy.")
+                    {:table table}))))
+
+(defn- require-transactional-target! [dst]
+  (let [engines (into {} (map (juxt :table_name :engine))
+                      (jdbc/execute! dst ["SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"]
+                                     source-row-options))]
+    (when-let [table (first (remove #(= "InnoDB" (get engines %)) migration-order))]
+      (throw (ex-info (str "MariaDB table " table " must use InnoDB for the migration.")
+                      {:table table})))))
+
+(defn- copy-and-verify! [dst]
+  (jdbc/with-transaction [src (sqlite-ds)]
+    (jdbc/with-transaction [target dst {:isolation :serializable}]
+      ;; Reject silent truncation and keep foreign-key checks on even with relaxed server defaults.
+      (jdbc/execute! target ["SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES', 'NO_AUTO_VALUE_ON_ZERO'), foreign_key_checks = 1, unique_checks = 1"])
+      (require-empty-target! target)
+      (reduce (fn [counts table]
+                (assoc counts table (migrate-table! src target table)))
+              {}
+              migration-order))))
 
 (defn migrate!
-  "Run the full SQLite → MariaDB migration. pause! (optional) is called once the target is known to be
-   empty, right before copying: it stops everything that writes to SQLite, so the copy is a consistent
-   snapshot and nothing written later is lost (see plauna.server's maintenance mode).
-   Returns {:ok true :counts {table n ...}} or {:ok false :error message}."
-  ([] (migrate! (fn [] nil)))
-  ([pause!]
-  (let [cfg (db-cfg/load-config)]
-    (if (not= :mariadb (:type cfg))
-      {:ok false :error "No MariaDB configuration found. Save a MariaDB config first."}
-      (let [src (sqlite-ds)]
-        (try
-          (t/log! :info "Starting SQLite → MariaDB migration.")
-          (with-open [dst (mariadb-ds cfg)]
-            (t/log! :info "Running Flyway on MariaDB target.")
-            (run-flyway! dst)
-            ;; Only into an empty database: a second run after the switch would bring back every e-mail,
-            ;; category and connection deleted on MariaDB since.
-            (if (pos? (table-count dst "headers"))
-              (do (t/log! :warn "Refused the SQLite → MariaDB migration: MariaDB already contains e-mails.")
-                  {:ok false :error "MariaDB already contains e-mails. Copying the SQLite file again would bring back everything deleted since the switch; the copy only runs into an empty database."})
-            (let [_            (pause!)
-                  counts       (into {} (for [t migration-order]
-                                          [t (migrate-table! src dst t)]))
-                  total-skip   (reduce + (map #(:skipped (val %)) counts))]
-              (t/log! :info ["Migration complete. Total skipped rows:" total-skip "Counts:" counts])
-              {:ok true :counts counts :skipped-total total-skip})))
-          (catch Exception e
-            (t/log! :error ["Migration failed:" (.getMessage e)])
-            {:ok false :error (.getMessage e)})))))))
+  "Prepare the staged target, pause SQLite writers, then copy, verify and publish in that order.
+   Startup remains on SQLite until the atomic config update after the MariaDB commit."
+  [pause!]
+  (try
+    (when-not (= :sqlite (db/db-type))
+      (throw (ex-info "Migration requires SQLite to be the active database." {})))
+    (let [cfg (db-cfg/migration-target)]
+      (when-not cfg
+        (throw (ex-info "Save a MariaDB migration target first." {})))
+      (when-not (.isFile (io/file (files/path-to-db-file)))
+        (throw (ex-info "The SQLite source file does not exist." {})))
+      (t/log! :info "Starting SQLite → MariaDB migration.")
+      (let [counts (with-open [dst (mariadb-ds cfg)]
+                     (run-flyway! dst)
+                     (require-transactional-target! dst)
+                     (require-empty-target! dst)
+                     (pause!)
+                     (copy-and-verify! dst))]
+        (db-cfg/activate-migration! cfg)
+        (t/log! :info ["Migration verified. MariaDB will be used on the next start. Row counts:" counts])
+        {:ok true :counts counts}))
+    (catch Exception e
+      (t/log! :error ["Migration failed:" (.getMessage e)])
+      {:ok false :error (.getMessage e)})))
 
 (defn test-connection!
   "Try to open one connection to the configured MariaDB. Returns {:ok true} or {:ok false :error message}."

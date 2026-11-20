@@ -5,6 +5,7 @@
      for a core control — without flatpickr the date filter would be unusable offline. -->
 <link rel="stylesheet" href="/css/flatpickr.min.css">
 <script src="/js/flatpickr.min.js"></script>
+<script src="/js/email-filters.js" defer></script>
 {% endblock %}
 
 {% block content %}
@@ -33,8 +34,7 @@
   <input type="hidden" name="filter" id="metadata-filter-input" value="{{page.filter}}" />
   <input type="hidden" name="date-from" id="date-from-input" value="{{page.date-from}}" />
   <input type="hidden" name="date-to" id="date-to-input" value="{{page.date-to}}" />
-  <!-- Keeps the column filters open after "Filter" was pressed, also when none of them is used yet. -->
-  <input type="hidden" name="filters" id="filters-input" value="{% if page.show-column-filters? %}on{% endif %}" />
+  {% include "emails-column-filter-fields.html" %}
 
   <div class="flex flex-wrap items-center gap-2">
     <h1 class="text-xl font-bold mr-1">{% t nav.emails %}</h1>
@@ -62,32 +62,32 @@
     {% if page.any-filter-active? %}
     <span class="w-px h-4 bg-base-300 mx-1" aria-hidden="true"></span>
     {% if page.batch-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('batch')" title="{% t list.remove-filter %}">{{page.batch-filter-label}} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="batch" title="{% t list.remove-filter %}">{{page.batch-filter-label}} <span aria-hidden="true">×</span></button>
     {% if batch-move-url %}
     <button class="btn btn-outline btn-xs" type="submit" form="batch-move-form" title="{% t list.batch-move-help %}">{% t list.batch-move %}</button>
     {% endif %}
     {% endif %}
     {% if page.suggestion-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('suggestion')" title="{% t list.remove-suggestion %}">{{page.suggestion-filter-label}} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="suggestion" title="{% t list.remove-suggestion %}">{{page.suggestion-filter-label}} <span aria-hidden="true">×</span></button>
     <a class="link link-hover text-xs" href="/categories/{{page.suggest-category}}?by={{page.suggest-by}}&amp;min={{page.suggest-min}}">{% t list.back-to-category %}</a>
     {% endif %}
     {% if page.search-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('search')" title="{% t list.remove-filter %}">{% t list.chip-search page.search-text %} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="search" title="{% t list.remove-filter %}">{% t list.chip-search page.search-text %} <span aria-hidden="true">×</span></button>
     {% endif %}
     {% if page.date-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('date')" title="{% t list.remove-filter %}">{% t list.chip-date page.date-chip-from page.date-chip-to %} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="date" title="{% t list.remove-filter %}">{% t list.chip-date page.date-chip-from page.date-chip-to %} <span aria-hidden="true">×</span></button>
     {% endif %}
     {% if page.subject-filter-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('subject-filter-checkbox')" title="{% t list.remove-filter %}">{{page.subject-filter-label}} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="subject-values" title="{% t list.remove-filter %}">{{page.subject-filter-label}} <span aria-hidden="true">×</span></button>
     {% endif %}
     {% if page.from-filter-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('from-filter-checkbox')" title="{% t list.remove-filter %}">{{page.from-filter-label}} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="from-keys" title="{% t list.remove-filter %}">{{page.from-filter-label}} <span aria-hidden="true">×</span></button>
     {% endif %}
     {% if page.to-filter-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('to-filter-checkbox')" title="{% t list.remove-filter %}">{{page.to-filter-label}} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="to-keys" title="{% t list.remove-filter %}">{{page.to-filter-label}} <span aria-hidden="true">×</span></button>
     {% endif %}
     {% if page.category-filter-active? %}
-    <button type="button" class="badge badge-soft badge-primary gap-1" onclick="clearAppliedFilter('category-filter-checkbox')" title="{% t list.remove-filter %}">{{page.category-filter-label}} <span aria-hidden="true">×</span></button>
+    <button type="button" class="badge badge-soft badge-primary gap-1" data-clear-filter="category-ids" title="{% t list.remove-filter %}">{{page.category-filter-label}} <span aria-hidden="true">×</span></button>
     {% endif %}
     <a class="btn btn-ghost btn-xs" href="/emails?size={{page.size}}">{% t list.clear-all %}</a>
     {% endif %}
@@ -106,7 +106,7 @@
 <!-- The table renders even with zero results: hiding it along with the filter bar would make an
      active filter invisible and drop it from the next submit. The column filters in its header show
      only after "Filter" was pressed, or while one of them is active. -->
-<div id="email-table" class="group rounded-box border border-base-300 bg-base-100" data-filters="{% if page.show-column-filters? %}on{% else %}off{% endif %}" data-checklists="{% if page.show-column-filters? %}loaded{% else %}none{% endif %}">
+<div id="email-table" class="group rounded-box border border-base-300 bg-base-100" data-filters="{% if page.show-column-filters? %}on{% else %}off{% endif %}">
   <table class="table table-sm table-fixed w-full max-md:block">
     <thead class="max-md:hidden max-md:group-data-[filters=on]:block">
       <tr class="max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-2 max-md:p-2 [&>th]:max-md:p-0 [&>th]:max-md:w-auto [&>th]:max-md:border-0">
@@ -118,30 +118,7 @@
               {% t list.column-from %}{% if page.from-filter-active? %} <span class="badge badge-xs" title="{{page.from-filter-label}}">{{page.from-filter-badge}}</span>{% endif %}
               <span aria-hidden="true">▾</span>
             </summary>
-            <div tabindex="0" class="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-20 w-96 max-w-[90vw] max-md:fixed max-md:inset-x-3 max-md:w-auto max-md:max-w-none min-w-0 overflow-hidden p-3 font-normal normal-case">
-              <input type="text" class="input input-sm mb-2 w-full" placeholder="{% t list.search-senders %}" aria-label="{% t list.search-senders %}" oninput="filterChecklist(this, 'from-checklist', 'from-filter-select-all')">
-              <label class="flex items-center gap-2 pb-2 mb-2 border-b border-base-300">
-                <input type="checkbox" class="checkbox checkbox-sm shrink-0" id="from-filter-select-all"
-                       onchange="toggleVisibleInChecklist(this, 'from-filter-checkbox', 'from-checklist')">
-                <span class="font-semibold">{% t list.select-all-visible %}</span>
-              </label>
-              <div id="from-checklist" class="max-h-56 overflow-y-auto overflow-x-hidden flex flex-col gap-1 w-full max-w-full min-w-0" data-column="from" data-checkbox-class="from-filter-checkbox" data-input-name="from-keys" data-master-id="from-filter-select-all" data-truncated="{% if senders-truncated? %}true{% else %}false{% endif %}">
-                {% for sender in senders %}
-                <label class="flex items-center gap-2 min-w-0" title="{% if sender.name %}{{sender.name}} - {{sender.address}}{% else %}{{sender.address}}{% endif %}">
-                  <input type="checkbox" class="checkbox checkbox-sm from-filter-checkbox shrink-0" name="from-keys"
-                         value="{{sender.contact_key}}" form="page-form" data-applied-checked="{% if sender.checked? %}true{% else %}false{% endif %}"
-                         onchange="updateSelectAllState('from-filter-select-all', 'from-filter-checkbox', 'from-checklist')" {% if sender.checked? %}checked{% endif %}>
-                  <span class="truncate">{% if sender.name %}{{sender.name}} - {{sender.address}}{% else %}{{sender.address}}{% endif %}</span>
-                </label>
-                {% endfor %}
-              </div>
-              {% if senders-truncated? %}<p class="text-xs opacity-70 mt-1 whitespace-normal">{% t list.truncated-from %}</p>{% endif %}
-              <div class="grid grid-cols-3 gap-1 mt-2 w-full max-w-full min-w-0">
-                <button class="btn btn-primary btn-xs w-full min-w-0" type="submit" form="page-form">{% t list.apply %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="resetChecklist('from-filter-checkbox', 'from-filter-select-all', 'from-checklist')">{% t list.reset %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="cancelChecklist(this, 'from-filter-checkbox', 'from-filter-select-all', 'from-checklist')">{% t list.cancel %}</button>
-              </div>
-            </div>
+            {% include "emails-filter-checklist.html" with column="from" parameter="from-keys" search=checklist-text.from.search truncated=checklist-text.from.truncated %}
           </details>
         </th>
         <th class="">
@@ -151,30 +128,7 @@
               {% t list.column-subject %}{% if page.subject-filter-active? %} <span class="badge badge-xs" title="{{page.subject-filter-label}}">{{page.subject-filter-badge}}</span>{% endif %}
               <span aria-hidden="true">▾</span>
             </summary>
-            <div tabindex="0" class="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-20 w-96 max-w-[90vw] max-md:fixed max-md:inset-x-3 max-md:w-auto max-md:max-w-none min-w-0 overflow-hidden p-3 font-normal normal-case">
-              <input type="text" class="input input-sm mb-2 w-full" placeholder="{% t list.search-subjects %}" aria-label="{% t list.search-subjects %}" oninput="filterChecklist(this, 'subject-checklist', 'subject-filter-select-all')">
-              <label class="flex items-center gap-2 pb-2 mb-2 border-b border-base-300">
-                <input type="checkbox" class="checkbox checkbox-sm shrink-0" id="subject-filter-select-all"
-                       onchange="toggleVisibleInChecklist(this, 'subject-filter-checkbox', 'subject-checklist')">
-                <span class="font-semibold">{% t list.select-all-visible %}</span>
-              </label>
-              <div id="subject-checklist" class="max-h-56 overflow-y-auto overflow-x-hidden flex flex-col gap-1 w-full max-w-full min-w-0" data-column="subject" data-checkbox-class="subject-filter-checkbox" data-input-name="subject-values" data-master-id="subject-filter-select-all" data-truncated="{% if subjects-truncated? %}true{% else %}false{% endif %}">
-                {% for subject-row in subjects %}
-                <label class="flex items-center gap-2 min-w-0" title="{{subject-row.subject}}">
-                  <input type="checkbox" class="checkbox checkbox-sm subject-filter-checkbox shrink-0" name="subject-values"
-                         value="{{subject-row.subject}}" form="page-form" data-applied-checked="{% if subject-row.checked? %}true{% else %}false{% endif %}"
-                         onchange="updateSelectAllState('subject-filter-select-all', 'subject-filter-checkbox', 'subject-checklist')" {% if subject-row.checked? %}checked{% endif %}>
-                  <span class="truncate">{{subject-row.subject}}</span>
-                </label>
-                {% endfor %}
-              </div>
-              {% if subjects-truncated? %}<p class="text-xs opacity-70 mt-1 whitespace-normal">{% t list.truncated-subject %}</p>{% endif %}
-              <div class="grid grid-cols-3 gap-1 mt-2 w-full max-w-full min-w-0">
-                <button class="btn btn-primary btn-xs w-full min-w-0" type="submit" form="page-form">{% t list.apply %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="resetChecklist('subject-filter-checkbox', 'subject-filter-select-all', 'subject-checklist')">{% t list.reset %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="cancelChecklist(this, 'subject-filter-checkbox', 'subject-filter-select-all', 'subject-checklist')">{% t list.cancel %}</button>
-              </div>
-            </div>
+            {% include "emails-filter-checklist.html" with column="subject" parameter="subject-values" search=checklist-text.subject.search truncated=checklist-text.subject.truncated %}
           </details>
         </th>
         <th class="w-48 hidden xl:table-cell group-data-[filters=on]:table-cell max-md:group-data-[filters=on]:block">
@@ -184,30 +138,7 @@
               {% t list.column-to %}{% if page.to-filter-active? %} <span class="badge badge-xs" title="{{page.to-filter-label}}">{{page.to-filter-badge}}</span>{% endif %}
               <span aria-hidden="true">▾</span>
             </summary>
-            <div tabindex="0" class="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-20 w-96 max-w-[90vw] max-md:fixed max-md:inset-x-3 max-md:w-auto max-md:max-w-none min-w-0 overflow-hidden p-3 font-normal normal-case">
-              <input type="text" class="input input-sm mb-2 w-full" placeholder="{% t list.search-recipients %}" aria-label="{% t list.search-recipients %}" oninput="filterChecklist(this, 'to-checklist', 'to-filter-select-all')">
-              <label class="flex items-center gap-2 pb-2 mb-2 border-b border-base-300">
-                <input type="checkbox" class="checkbox checkbox-sm shrink-0" id="to-filter-select-all"
-                       onchange="toggleVisibleInChecklist(this, 'to-filter-checkbox', 'to-checklist')">
-                <span class="font-semibold">{% t list.select-all-visible %}</span>
-              </label>
-              <div id="to-checklist" class="max-h-56 overflow-y-auto overflow-x-hidden flex flex-col gap-1 w-full max-w-full min-w-0" data-column="to" data-checkbox-class="to-filter-checkbox" data-input-name="to-keys" data-master-id="to-filter-select-all" data-truncated="{% if recipients-truncated? %}true{% else %}false{% endif %}">
-                {% for recipient in recipients %}
-                <label class="flex items-center gap-2 min-w-0" title="{% if recipient.name %}{{recipient.name}} - {{recipient.address}}{% else %}{{recipient.address}}{% endif %}">
-                  <input type="checkbox" class="checkbox checkbox-sm to-filter-checkbox shrink-0" name="to-keys"
-                         value="{{recipient.contact_key}}" form="page-form" data-applied-checked="{% if recipient.checked? %}true{% else %}false{% endif %}"
-                         onchange="updateSelectAllState('to-filter-select-all', 'to-filter-checkbox', 'to-checklist')" {% if recipient.checked? %}checked{% endif %}>
-                  <span class="truncate">{% if recipient.name %}{{recipient.name}} - {{recipient.address}}{% else %}{{recipient.address}}{% endif %}</span>
-                </label>
-                {% endfor %}
-              </div>
-              {% if recipients-truncated? %}<p class="text-xs opacity-70 mt-1 whitespace-normal">{% t list.truncated-to %}</p>{% endif %}
-              <div class="grid grid-cols-3 gap-1 mt-2 w-full max-w-full min-w-0">
-                <button class="btn btn-primary btn-xs w-full min-w-0" type="submit" form="page-form">{% t list.apply %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="resetChecklist('to-filter-checkbox', 'to-filter-select-all', 'to-checklist')">{% t list.reset %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="cancelChecklist(this, 'to-filter-checkbox', 'to-filter-select-all', 'to-checklist')">{% t list.cancel %}</button>
-              </div>
-            </div>
+            {% include "emails-filter-checklist.html" with column="to" parameter="to-keys" search=checklist-text.to.search truncated=checklist-text.to.truncated %}
           </details>
         </th>
         <th class="w-48">
@@ -217,29 +148,7 @@
               {% t list.column-category %}{% if page.category-filter-active? %} <span class="badge badge-xs" title="{{page.category-filter-label}}">{{page.category-filter-badge}}</span>{% endif %}
               <span aria-hidden="true">▾</span>
             </summary>
-            <div tabindex="0" class="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-20 w-96 max-w-[90vw] max-md:fixed max-md:inset-x-3 max-md:w-auto max-md:max-w-none min-w-0 overflow-hidden p-3 font-normal normal-case">
-              <label class="flex items-center gap-2 pb-2 mb-2 border-b border-base-300">
-                <input type="checkbox" class="checkbox checkbox-sm shrink-0" id="category-filter-select-all"
-                       onchange="toggleVisibleInChecklist(this, 'category-filter-checkbox', 'category-checklist')">
-                <span class="font-semibold">{% t list.select-all %}</span>
-              </label>
-              <div id="category-checklist" class="max-h-56 overflow-y-auto overflow-x-hidden flex flex-col gap-1 w-full max-w-full min-w-0">
-                {% for category in category-filter-options %}
-                <label class="flex items-center gap-2 min-w-0" title="{{category.name}}">
-                  <input type="checkbox" class="checkbox checkbox-sm category-filter-checkbox shrink-0" name="category-ids"
-                         value="{{category.id|default:"n-a"}}" form="page-form" data-applied-checked="{% if category.checked? %}true{% else %}false{% endif %}"
-                         onchange="updateSelectAllState('category-filter-select-all', 'category-filter-checkbox', 'category-checklist')" {% if category.checked? %}checked{% endif %}>
-                  <span class="inline-block size-2.5 rounded-full shrink-0" style="background-color: {{category.color|category-color}};"></span>
-                  <span class="truncate">{{category.name}}</span>
-                </label>
-                {% endfor %}
-              </div>
-              <div class="grid grid-cols-3 gap-1 mt-2 w-full max-w-full min-w-0">
-                <button class="btn btn-primary btn-xs w-full min-w-0" type="submit" form="page-form">{% t list.apply %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="resetChecklist('category-filter-checkbox', 'category-filter-select-all', 'category-checklist')">{% t list.reset %}</button>
-                <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" onclick="cancelChecklist(this, 'category-filter-checkbox', 'category-filter-select-all', 'category-checklist')">{% t list.cancel %}</button>
-              </div>
-            </div>
+            {% include "emails-filter-checklist.html" with column="category" parameter="category-ids" search=checklist-text.category.search truncated=checklist-text.category.truncated %}
           </details>
         </th>
         <th class="w-24 text-right max-md:hidden">{% t list.column-date %}</th>
@@ -570,216 +479,6 @@
       document.getElementById('page-form').requestSubmit();
     });
   });
-
-  // "Filter" shows the column filters in the table header; they stay visible while one is active.
-  (function () {
-    var toggle = document.getElementById('filter-toggle');
-    var table = document.getElementById('email-table');
-    toggle.addEventListener('click', function () {
-      var on = table.dataset.filters !== 'on';
-      var url = new URL(window.location.href);
-      if (on && table.dataset.checklists !== 'loaded') {
-        // The Subject/From/To checklists are only computed on request: load the page with them.
-        url.searchParams.set('filters', 'on');
-        window.location.href = url.toString();
-        return;
-      }
-      document.getElementById('filters-input').value = on ? 'on' : '';
-      if (!on && url.searchParams.has('filters')) {
-        url.searchParams.delete('filters');
-        window.history.replaceState(null, '', url.toString());
-      }
-      table.dataset.filters = on ? 'on' : 'off';
-      toggle.setAttribute('aria-pressed', on ? 'true' : 'false');
-      toggle.classList.toggle('btn-active', on);
-    });
-    toggle.classList.toggle('btn-active', table.dataset.filters === 'on');
-  })();
-
-  function closeFilterDropdown(element) {
-    var details = element.closest('details.dropdown');
-    if (details) {
-      details.open = false;
-      return;
-    }
-    var active = document.activeElement;
-    if (active && element.closest('.dropdown').contains(active)) { active.blur(); }
-  }
-
-  // Native <details>/<summary> makes the filters work consistently in Safari as well as Chromium.
-  // Close a filter when clicking elsewhere, preserving the familiar dropdown behavior.
-  document.addEventListener('click', function (event) {
-    document.querySelectorAll('details.dropdown[open]').forEach(function (dropdown) {
-      if (!dropdown.contains(event.target)) { dropdown.open = false; }
-    });
-  });
-
-  function cancelChecklist(button, checkboxClass, masterId, listId) {
-    // The server-rendered applied state is immutable until a submit reloads the page. Keeping it
-    // on each checkbox makes Cancel reliable for mouse, keyboard, and repeated dropdown openings.
-    document.querySelectorAll('.' + checkboxClass).forEach(function (box) {
-      box.checked = box.dataset.appliedChecked === 'true';
-    });
-    updateSelectAllState(masterId, checkboxClass, listId);
-    closeFilterDropdown(button);
-  }
-
-  function resetChecklist(checkboxClass, masterId, listId) {
-    document.querySelectorAll('.' + checkboxClass).forEach(function (box) { box.checked = true; });
-    updateSelectAllState(masterId, checkboxClass, listId);
-  }
-
-  function visibleChecklistBoxes(checkboxClass, listId) {
-    return Array.prototype.filter.call(document.querySelectorAll('.' + checkboxClass), function (box) {
-      var label = box.closest('label');
-      return !label || !label.hidden;
-    });
-  }
-
-  // The master checkbox operates only on values currently visible after the dropdown's text search.
-  // Its indeterminate state communicates a partial selection instead of pretending everything is on.
-  function toggleVisibleInChecklist(masterCheckbox, checkboxClass, listId) {
-    visibleChecklistBoxes(checkboxClass, listId).forEach(function (box) {
-      box.checked = masterCheckbox.checked;
-    });
-    updateSelectAllState(masterCheckbox.id, checkboxClass, listId);
-  }
-
-  function updateSelectAllState(masterId, checkboxClass, listId) {
-    var master = document.getElementById(masterId);
-    var boxes = visibleChecklistBoxes(checkboxClass, listId);
-    var checkedCount = boxes.filter(function (box) { return box.checked; }).length;
-    master.disabled = boxes.length === 0;
-    master.checked = boxes.length > 0 && checkedCount === boxes.length;
-    master.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
-  }
-
-  function addFilterParameter(form, name, value) {
-    var input = document.createElement('input');
-    input.type = 'hidden';
-    input.name = name;
-    input.value = value;
-    input.className = 'generated-checklist-filter';
-    form.appendChild(input);
-  }
-
-  // Encode the shorter side of each checklist to keep the GET URL bounded. An explicit "-none"
-  // sentinel distinguishes a deliberately empty selection from an absent, unfiltered parameter.
-  document.getElementById('page-form').addEventListener('submit', function () {
-    var form = this;
-    form.querySelectorAll('.generated-checklist-filter').forEach(function (input) { input.remove(); });
-    [{checkboxClass: 'category-filter-checkbox', include: 'category-ids', exclude: 'category-ids-exclude', none: 'category-ids-none'},
-     {checkboxClass: 'subject-filter-checkbox', include: 'subject-values', exclude: 'subject-values-exclude', none: 'subject-values-none'},
-     {checkboxClass: 'from-filter-checkbox', include: 'from-keys', exclude: 'from-keys-exclude', none: 'from-keys-none'},
-     {checkboxClass: 'to-filter-checkbox', include: 'to-keys', exclude: 'to-keys-exclude', none: 'to-keys-none'}].forEach(function (config) {
-      var boxes = Array.prototype.slice.call(document.querySelectorAll('.' + config.checkboxClass));
-      if (!boxes.length) return;
-      var checked = boxes.filter(function (box) { return box.checked; });
-      var unchecked = boxes.filter(function (box) { return !box.checked; });
-      boxes.forEach(function (box) { box.disabled = true; });
-      if (checked.length === 0) {
-        addFilterParameter(form, config.none, 'true');
-      } else if (checked.length < boxes.length && checked.length <= unchecked.length) {
-        checked.forEach(function (box) { addFilterParameter(form, config.include, box.value); });
-      } else if (unchecked.length > 0) {
-        unchecked.forEach(function (box) { addFilterParameter(form, config.exclude, box.value); });
-      }
-    });
-  });
-
-  // The search box at the top of a Subject/From/To filter dropdown: narrows the (possibly long)
-  // checklist to matching entries - the underlying filter is still whichever boxes end up checked,
-  // exactly like Excel's own column filter search box. A cut-off list (data-truncated) does not hold
-  // every value, so it also asks the server and adds the matches that were missing.
-  function filterChecklist(searchInput, listId, masterId, skipServerSearch) {
-    var list = document.getElementById(listId);
-    var query = searchInput.value.toLowerCase();
-    list.querySelectorAll('label').forEach(function (label) {
-      label.hidden = label.textContent.toLowerCase().indexOf(query) === -1;
-    });
-    var firstBox = list.querySelector('input[type="checkbox"]');
-    if (firstBox) {
-      var checkboxClass = Array.prototype.find.call(firstBox.classList, function (name) {
-        return name.endsWith('-filter-checkbox');
-      });
-      updateSelectAllState(masterId, checkboxClass, listId);
-    }
-    if (!skipServerSearch) { searchChecklistOnServer(searchInput, list, masterId); }
-  }
-
-  function checklistEntry(list, option) {
-    var label = document.createElement('label');
-    label.className = 'flex items-center gap-2 min-w-0';
-    label.title = option.label;
-    var box = document.createElement('input');
-    box.type = 'checkbox';
-    box.className = 'checkbox checkbox-sm ' + list.dataset.checkboxClass + ' shrink-0';
-    box.name = list.dataset.inputName;
-    box.value = option.value;
-    box.setAttribute('form', 'page-form');
-    box.checked = option.checked === true;
-    box.dataset.appliedChecked = box.checked ? 'true' : 'false';
-    box.addEventListener('change', function () {
-      updateSelectAllState(list.dataset.masterId, list.dataset.checkboxClass, list.id);
-    });
-    var text = document.createElement('span');
-    text.className = 'truncate';
-    text.textContent = option.label;
-    label.appendChild(box);
-    label.appendChild(text);
-    return label;
-  }
-
-  var checklistSearchTimers = {};
-
-  function searchChecklistOnServer(searchInput, list, masterId) {
-    if (list.dataset.truncated !== 'true') return;
-    clearTimeout(checklistSearchTimers[list.id]);
-    var query = searchInput.value.trim();
-    if (query.length < 2) return;
-    checklistSearchTimers[list.id] = setTimeout(function () {
-      // The page's own URL carries the applied filters, so the matches are scoped like the list.
-      var params = new URLSearchParams(window.location.search);
-      params.set('column', list.dataset.column);
-      params.set('q', query);
-      fetch('/emails/filter-options?' + params.toString(), {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
-        .then(function (response) { return response.ok ? response.json() : []; })
-        .then(function (options) {
-          if (searchInput.value.trim() !== query) return;
-          var known = {};
-          list.querySelectorAll('input[type="checkbox"]').forEach(function (box) { known[box.value] = true; });
-          options.forEach(function (option) {
-            if (!known[option.value]) { list.appendChild(checklistEntry(list, option)); }
-          });
-          filterChecklist(searchInput, list.id, masterId, true);
-        })
-        .catch(function () { /* The local matches stay; a failed lookup only means nothing is added. */ });
-    }, 250);
-  }
-
-  function clearAppliedFilter(filter) {
-    if (filter === 'metadata') {
-      document.getElementById('metadata-filter-input').value = 'all';
-    } else if (filter === 'suggestion') {
-      document.getElementById('suggest-category-input').value = '';
-    } else if (filter === 'search') {
-      document.getElementById('body-search-input').value = '';
-    } else if (filter === 'batch') {
-      document.querySelectorAll('input[name="batch"]').forEach(function (input) { input.value = ''; });
-    } else if (filter === 'date') {
-      document.getElementById('date-from-input').value = '';
-      document.getElementById('date-to-input').value = '';
-    } else {
-      document.querySelectorAll('.' + filter).forEach(function (box) { box.checked = true; });
-    }
-    document.getElementById('page-form').requestSubmit();
-  }
-
-  [['subject-filter-select-all', 'subject-filter-checkbox', 'subject-checklist'],
-   ['from-filter-select-all', 'from-filter-checkbox', 'from-checklist'],
-   ['to-filter-select-all', 'to-filter-checkbox', 'to-checklist'],
-   ['category-filter-select-all', 'category-filter-checkbox', 'category-checklist']]
-    .forEach(function (config) { updateSelectAllState(config[0], config[1], config[2]); });
 
   // Date range filter: a single flatpickr calendar drives the two hidden date-from/date-to fields
   // that #page-form actually submits.

@@ -159,8 +159,7 @@
       (.scheduleWithFixedDelay executor
                                ^Runnable (fn []
                                            ;; Paused for the switch to MariaDB: the accounts stay disconnected.
-                                           (try (when-not (server/in-maintenance?)
-                                                  (retry-unconnected-connections! context))
+                                           (try (server/call-while-running! #(retry-unconnected-connections! context) (constantly nil))
                                                 (catch Throwable e
                                                   (t/log! {:level :error :error e} "Retrying unconnected connections failed."))))
                                (long connection-retry-interval-seconds)

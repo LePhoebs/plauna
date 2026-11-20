@@ -1108,7 +1108,45 @@
       (is (= 503 (:status (handler {:request-method :post :uri "/metadata/category"}))))
       (is (= 503 (:status (handler {:request-method :get :uri "/emails"}))) "Only the database page stays open: some pages write while shown")
       (is (= 200 (:status (handler {:request-method :post :uri "/admin/database/config"}))) "The database page still works")
+      (is (= 503 (:status (handler {:request-method :post :uri "/admin/database"}))) "Schema changes stay paused")
       (finally (reset! flag false)))))
+
+(deftest migration-drains-admitted-web-requests-before-copying
+  (let [flag @#'server/maintenance?
+        wait-work @#'server/await-work!
+        started (promise)
+        finish-request (promise)
+        draining (promise)
+        committed (atom false)
+        handler (server/wrap-maintenance
+                 (fn [_]
+                   (deliver started true)
+                   (when (deref finish-request 3000 false) (reset! committed true))
+                   {:status 204}))]
+    (with-redefs-fn {#'server/await-work! (fn [& args]
+                                         (deliver draining true)
+                                         (apply wait-work args))
+                     #'server/running-writers (constantly [])
+                     #'plauna.messaging/barrier! (constantly {:ok true})
+                     #'plauna.client/disconnect-all (fn [] nil)
+                     #'plauna.client/stop-health-checks! (fn [] nil)
+                     #'server/stop-training-scheduler! (fn [] nil)
+                     #'server/stop-retention-scheduler! (fn [] nil)
+                     #'app/stop-bulk-work! (fn [] nil)}
+      (fn []
+        (let [request (future (handler {:request-method :post :uri "/metadata/category"}))]
+          (try
+            (is (deref started 2000 false))
+            (let [copy (future (#'server/enter-maintenance!) @committed)]
+              (is (deref draining 2000 false))
+              (is (= 503 (:status (handler {:request-method :post :uri "/metadata/category"}))))
+              (is (= :waiting (deref copy 150 :waiting)))
+              (deliver finish-request true)
+              (is (true? (deref copy 3000 false)) "A write admitted before maintenance is included in the copy")
+              (is (= 204 (:status (deref request 2000 {})))))
+            (finally
+              (deliver finish-request true)
+              (reset! flag false))))))))
 
 (deftest a-refused-migration-gives-the-lock-back
   (let [job @#'server/event-bus-job]

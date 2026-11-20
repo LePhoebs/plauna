@@ -641,3 +641,19 @@
       (server/score-all-emails!)
       (is (true? (second @recorded)))
       (is (= {} (db/category-scores-of "sf-a")) "Scores below 1 % are not stored"))))
+
+(deftest body-search-ids-honour-the-date-range-and-survive-a-large-match-set
+  (db/save-headers [{:mime-type "text/plain" :subject "s" :message-id "bs-2024" :date 1717200000 :in-reply-to nil}
+                    {:mime-type "text/plain" :subject "s" :message-id "bs-2020" :date 1577836800 :in-reply-to nil}])
+  (db/save-bodies [{:message-id "bs-2024" :mime-type "text/plain" :content "a zebrafinch here"}
+                   {:message-id "bs-2020" :mime-type "text/plain" :content "another zebrafinch"}])
+  (let [in-2024 [:and [:>= :headers.date 1704067200] [:< :headers.date 1735689600]]]
+    (is (= #{"bs-2024" "bs-2020"} (set (db/content-match-message-ids "zebrafinch" nil))))
+    (is (= ["bs-2024"] (db/content-match-message-ids "zebrafinch" in-2024))
+        "The date range narrows the body scan itself"))
+  ;; Over max-inlined-search-ids the ids go to SQLite as one JSON parameter, not a repeated LIKE scan.
+  (with-redefs [app/max-inlined-search-ids 1]
+    (is (= #{"bs-2024" "bs-2020"}
+           (->> (app/fetch-emails {:db (db/->SqliteDB) :db-type :sqlite :time-zone "UTC"}
+                                  {:filter "all" :search-text "zebrafinch" :page 1 :size 100})
+                :data (map #(-> % :header :message-id)) set)))))

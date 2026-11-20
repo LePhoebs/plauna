@@ -3,34 +3,7 @@
      The form-specific "page" input stays in emails-pagination.html. -->
 <input type="hidden" name="size" value="{{page.size}}" />
 <input type="hidden" name="search-text" value="{{page.search-text}}" />
-{% for subject in page.subject-values %}
-<input type="hidden" name="subject-values" value="{{subject}}" />
-{% endfor %}
-{% for subject in page.subject-values-exclude %}
-<input type="hidden" name="subject-values-exclude" value="{{subject}}" />
-{% endfor %}
-{% if page.subject-values-none %}<input type="hidden" name="subject-values-none" value="true" />{% endif %}
-{% for from-key in page.from-keys %}
-<input type="hidden" name="from-keys" value="{{from-key}}" />
-{% endfor %}
-{% for from-key in page.from-keys-exclude %}
-<input type="hidden" name="from-keys-exclude" value="{{from-key}}" />
-{% endfor %}
-{% if page.from-keys-none %}<input type="hidden" name="from-keys-none" value="true" />{% endif %}
-{% for to-key in page.to-keys %}
-<input type="hidden" name="to-keys" value="{{to-key}}" />
-{% endfor %}
-{% for to-key in page.to-keys-exclude %}
-<input type="hidden" name="to-keys-exclude" value="{{to-key}}" />
-{% endfor %}
-{% if page.to-keys-none %}<input type="hidden" name="to-keys-none" value="true" />{% endif %}
-{% for category-id in page.category-ids %}
-<input type="hidden" name="category-ids" value="{{category-id}}" />
-{% endfor %}
-{% for category-id in page.category-ids-exclude %}
-<input type="hidden" name="category-ids-exclude" value="{{category-id}}" />
-{% endfor %}
-{% if page.category-ids-none %}<input type="hidden" name="category-ids-none" value="true" />{% endif %}
+{% include "emails-column-filter-fields.html" %}
 <input type="hidden" name="filter" value="{{page.filter}}" />
 <input type="hidden" name="date-from" value="{{page.date-from}}" />
 <input type="hidden" name="date-to" value="{{page.date-to}}" />
@@ -38,4 +11,3 @@
 <input type="hidden" name="suggest-category" value="{{page.suggest-category}}" />
 <input type="hidden" name="suggest-by" value="{{page.suggest-by}}" />
 <input type="hidden" name="suggest-min" value="{{page.suggest-min}}" />
-{% if page.show-column-filters? %}<input type="hidden" name="filters" value="on" />{% endif %}

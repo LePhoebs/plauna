@@ -29,3 +29,26 @@
         (is (= {:type :mariadb :host "db" :port 3306} (db-cfg/read-file)))
         (is (not (.exists (io/file (str path ".tmp")))) "No temporary file is left behind"))
       (finally (run! #(io/delete-file % true) (reverse (file-seq dir)))))))
+
+(deftest only-a-published-migration-selects-the-saved-mariadb-target
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory "db-migration-config" (make-array java.nio.file.attribute.FileAttribute 0)))
+        path (str (io/file dir "db-config.edn"))
+        target {:host "migration-target" :name "mail-copy" :ssl-mode "verify-full"}]
+    (try
+      (with-redefs-fn {#'db-cfg/config-file-path (constantly path)
+                       #'db-cfg/env-str {"PLAUNA_DB_TYPE" "mariadb" "PLAUNA_DB_HOST" "other-host"}}
+        (fn []
+          (db-cfg/save-migration-target! target)
+          (let [original-target (db-cfg/migration-target)]
+            (is (= {:type :sqlite} (db-cfg/load-config)) "Startup uses SQLite while the copy is pending")
+            (is (false? (db-cfg/verified-migration?)))
+            (db-cfg/save-migration-target! (assoc target :name "second-copy"))
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"target changed"
+                                  (db-cfg/activate-migration! original-target)))
+            (is (= {:type :sqlite} (db-cfg/load-config)))
+            (let [verified (db-cfg/migration-target)]
+              (db-cfg/activate-migration! verified)
+              (is (= verified (db-cfg/load-config)) "Startup uses exactly the published target")
+              (is (true? (db-cfg/verified-migration?)))
+              (is (nil? (db-cfg/migration-target)))))))
+      (finally (run! #(io/delete-file % true) (reverse (file-seq dir)))))))

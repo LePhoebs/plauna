@@ -922,76 +922,35 @@
     (is (= {:where [:in :metadata.category [1]] :order-by [[:date :desc]]} @captured)))
   "If both are somehow present, include takes precedence (the UI only ever sends one)")
 
-(deftest fetch-emails-marks-selected-categories-checked
+(deftest category-checklist-marks-applied-selections
   (let [db (reify int/DB
-             (fetch-categories [_] [{:id 1 :name "Work"} {:id 2 :name "Personal"}])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))
-        result (app/fetch-emails {:db db} {:filter "all" :category-ids ["1"] :page 1 :size 20})
-        by-name (into {} (map (juxt :name :checked?)) (:categories (:optional result)))]
-    (is (= {"Work" true "Personal" false "No category" false} by-name)))
-  "Only the selected category (and not the others, including n/a) is marked checked")
+             (fetch-categories [_] [{:id 1 :name "Work" :color "#112233"}
+                                     {:id 2 :name "Personal"}])
+             (fetch-header-categories [_ _] [{:category 1} {:category 2} {:category nil}]))
+        options (fn [params] (:options (app/filter-checklist {:db db} params :category)))
+        checked (fn [params] (into {} (map (juxt :value :checked)) (options params)))]
+    (is (= {"1" true "2" false "n-a" false} (checked {:category-ids ["1"]})))
+    (is (= {"1" true "2" true "n-a" true} (checked {})))
+    (is (= {"1" false "2" true "n-a" true} (checked {:category-ids-exclude ["1"]})))
+    (is (= {"1" false "2" false "n-a" false} (checked {:category-ids-none "true"})))
+    (is (= "#112233" (:color (first (options {})))))))
 
-(deftest fetch-emails-marks-every-category-checked-when-unfiltered
+(deftest checklists-mark-each-columns-applied-selection-independently
   (let [db (reify int/DB
-             (fetch-categories [_] [{:id 1 :name "Work"} {:id 2 :name "Personal"}])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))
-        result (app/fetch-emails {:db db} {:filter "all" :page 1 :size 20})
-        checked-flags (map :checked? (:categories (:optional result)))]
-    (is (every? true? checked-flags)))
-  "Before any checkbox is unchecked, every category (including n/a) shows as checked")
-
-(deftest fetch-emails-marks-categories-checked-in-exclude-mode
-  (let [db (reify int/DB
-             (fetch-categories [_] [{:id 1 :name "Work"} {:id 2 :name "Personal"}])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))
-        result (app/fetch-emails {:db db} {:filter "all" :category-ids-exclude ["1"] :page 1 :size 20})
-        by-name (into {} (map (juxt :name :checked?)) (:categories (:optional result)))]
-    (is (= {"Work" false "Personal" true "No category" true} by-name)))
-  "In exclude mode, every category is checked except the excluded one")
-
-(deftest fetch-emails-marks-selected-subjects-senders-and-recipients-checked
-  (let [db (reify int/DB
-             (fetch-categories [_] [])
              (fetch-distinct-subjects [_ _] [{:subject "Invoice"} {:subject "Newsletter"}])
              (fetch-distinct-senders [_ _] [{:contact_key "s1" :name "Alice" :address "alice@example.com"}
-                                          {:contact_key "s2" :name "Bob" :address "bob@example.com"}])
-             (fetch-distinct-recipients [_ _] [{:contact_key "r1" :name "Me" :address "me@example.com"}])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))
-        result (app/fetch-emails {:db db} {:filter "all" :subject-values ["Invoice"] :from-keys ["s2"] :page 1 :size 20})
-        optional (:optional result)]
-    (is (= {"Invoice" true "Newsletter" false} (into {} (map (juxt :subject :checked?)) (:subjects optional))))
-    (is (= {"s1" false "s2" true} (into {} (map (juxt :contact_key :checked?)) (:senders optional))))
-    (is (every? true? (map :checked? (:recipients optional))) "Recipients are untouched, so all show as checked"))
-  "Each column filter's checked state is independent of the others")
+                                           {:contact_key "s2" :name "Bob" :address "bob@example.com"}])
+             (fetch-distinct-recipients [_ _] [{:contact_key "r1" :name "Me" :address "me@example.com"}]))
+        params {:subject-values ["Invoice"] :from-keys ["s2"]}
+        checked (fn [parameters column]
+                  (into {} (map (juxt :value :checked))
+                        (:options (app/filter-checklist {:db db} parameters column))))]
+    (is (= {"Invoice" true "Newsletter" false} (checked params :subject)))
+    (is (= {"s1" false "s2" true} (checked params :from)))
+    (is (= {"s1" true "s2" false} (checked {:from-keys-exclude ["s2"]} :from)))
+    (is (= {"r1" true} (checked params :to)))))
 
-(deftest fetch-emails-marks-senders-checked-in-exclude-mode
-  (let [db (reify int/DB
-             (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [{:contact_key "s1" :name "Alice" :address "alice@example.com"}
-                                          {:contact_key "s2" :name "Bob" :address "bob@example.com"}])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))
-        result (app/fetch-emails {:db db} {:filter "all" :from-keys-exclude ["s1"] :page 1 :size 20})
-        by-key (into {} (map (juxt :contact_key :checked?)) (:senders (:optional result)))]
-    (is (= {"s1" false "s2" true} by-key)))
-  "In exclude mode, every sender is checked except the excluded one")
-
-(deftest fetch-emails-scopes-from-checklist-to-other-active-filters
+(deftest filter-checklist-scopes-from-to-other-active-filters
   ;; The From checklist's possible values must reflect every OTHER active filter (here, category),
   ;; but never the From filter's own selection - otherwise picking a sender would immediately narrow
   ;; the From dropdown down to just that one sender.
@@ -1003,12 +962,12 @@
              (fetch-distinct-recipients [_ _] [])
              (fetch-header-categories [_ _] [])
              (fetch-emails [_ _ _] {:data [] :total 0}))]
-    (app/fetch-emails {:db db} {:filter "all" :category-ids ["1"] :from-keys ["some-key"] :page 1 :size 20})
+    (app/filter-checklist {:db db} {:category-ids ["1"] :from-keys ["some-key"]} :from)
     (is (= [:in :metadata.category [1]] @captured-where)
         "Scoped to the category filter only; the From filter itself is not applied to its own checklist"))
   "Each checklist's possible-values query excludes its own filter but keeps every other active one")
 
-(deftest fetch-emails-scopes-subject-checklist-to-other-active-filters
+(deftest filter-checklist-scopes-subject-to-other-active-filters
   (let [captured-where (atom :not-called)
         db (reify int/DB
              (fetch-categories [_] [])
@@ -1017,7 +976,7 @@
              (fetch-distinct-recipients [_ _] [])
              (fetch-header-categories [_ _] [])
              (fetch-emails [_ _ _] {:data [] :total 0}))]
-    (app/fetch-emails {:db db} {:filter "all" :from-keys ["some-key"] :subject-values ["Invoice"] :page 1 :size 20})
+    (app/filter-checklist {:db db} {:from-keys ["some-key"] :subject-values ["Invoice"]} :subject)
     (let [flat (tree-seq coll? seq @captured-where)]
       (is (some #{"some-key"} flat) "The From filter is applied")
       (is (not (some #{"Invoice"} flat)) "The Subject filter's own selection is not applied to its own checklist")))
@@ -1037,19 +996,19 @@
     (fetch-header-categories [_ _] [])
     (fetch-emails [_ _ _] {:data [] :total 0})))
 
-(deftest fetch-emails-keeps-a-selected-sender-that-fell-off-a-cut-off-list
+(deftest filter-checklist-keeps-a-selected-sender-that-fell-off-a-cut-off-list
   ;; A sender found through the server-side search and applied must still be in the checklist after
-  ;; the reload - otherwise the next Apply would submit it as unchecked.
+  ;; the reload, so it is visible when the checklist is reopened.
   (let [calls (atom [])
         senders [{:contact_key "a" :name "A" :address "a@example.com"} {:contact_key "b" :name "B" :address "b@example.com"}]]
     (with-redefs [int/distinct-value-limit 2]
-      (let [optional (:optional (app/fetch-emails {:db (sender-db senders calls)} {:filter "all" :from-keys ["zed"] :page 1 :size 20}))]
-        (is (= [["a" false] ["b" false] ["zed" true]] (mapv (juxt :contact_key :checked?) (:senders optional))))
-        (is (true? (:senders-truncated? optional)))
+      (let [checklist (app/filter-checklist {:db (sender-db senders calls)} {:from-keys ["zed"]} :from)]
+        (is (= [["a" false] ["b" false] ["zed" true]] (mapv (juxt :value :checked) (:options checklist))))
+        (is (true? (:truncated checklist)))
         (is (= 2 (count @calls)) "One lookup for the list, one for the selected sender that was missing")))
     (reset! calls [])
-    (let [optional (:optional (app/fetch-emails {:db (sender-db senders calls)} {:filter "all" :from-keys ["a"] :page 1 :size 20}))]
-      (is (false? (:senders-truncated? optional)))
+    (let [checklist (app/filter-checklist {:db (sender-db senders calls)} {:from-keys ["a"]} :from)]
+      (is (false? (:truncated checklist)))
       (is (= 1 (count @calls)) "A complete list needs no extra lookup"))))
 
 (deftest filter-options-searches-the-column-scoped-by-the-other-filters
@@ -1065,7 +1024,7 @@
   (is (= [] (app/filter-options {:db nil} {} :from "  ")) "A blank search finds nothing")
   (is (= [] (app/filter-options {:db nil} {} nil "x")) "An unknown column finds nothing"))
 
-(deftest fetch-emails-scopes-category-checklist-to-other-active-filters
+(deftest filter-checklist-scopes-category-to-other-active-filters
   (let [captured-where (atom :not-called)
         db (reify int/DB
              (fetch-categories [_] [{:id 1 :name "Work"} {:id 2 :name "Personal"}])
@@ -1074,13 +1033,16 @@
              (fetch-distinct-recipients [_ _] [])
              (fetch-header-categories [_ where] (reset! captured-where where) [{:category 1}])
              (fetch-emails [_ _ _] {:data [] :total 0}))
-        result (app/fetch-emails {:db db} {:filter "all" :from-keys ["alice-key"] :page 1 :size 20})]
+        params {:from-keys ["alice-key"] :category-ids ["1"] :filters "on"}
+        result (app/fetch-emails {:db db} params)
+        _ (is (= :not-called @captured-where) "The list loads without a category checklist")
+        checklist (app/filter-checklist {:db db} params :category)]
     (is (= [:in :headers.message-id
             {:select [:communications.message-id] :from [:communications]
              :where [:and [:in :communications.type ["sender" ":sender" "from"]] [:in :communications.contact-key ["alice-key"]]]}]
            @captured-where)
         "The category checklist's reachable set is scoped by the From filter")
-    (is (= ["Work"] (mapv :name (:category-filter-options (:optional result))))
+    (is (= ["Work"] (mapv :label (:options checklist)))
         "Only categories fetch-header-categories reports as reachable appear in the checklist")
     (is (= #{"Work" "Personal" "No category"} (into #{} (map :name) (:categories (:optional result))))
         "The per-row reassignment dropdown (:categories) is never narrowed"))
@@ -1362,7 +1324,7 @@
              (fetch-distinct-senders [_ _] [])
              (fetch-distinct-recipients [_ _] [])
              (fetch-header-categories [_ _] [])
-             (fetch-content-match-ids [_ text] (swap! lookups inc) (if (= "invoice" text) ["m-1" "m-2"] []))
+             (fetch-content-match-ids [_ text _] (swap! lookups inc) (if (= "invoice" text) ["m-1" "m-2"] []))
              (fetch-emails [_ _ customization] (reset! captured customization) {:data [] :total 0}))]
     (app/fetch-emails {:db db :db-type :sqlite} {:filter "all" :search-text "invoice" :page 1 :size 20})
     (is (= 1 @lookups) "The bodies table is scanned once per page load, not once per statement")
@@ -1546,10 +1508,6 @@
   (let [pages (atom [])
         db (reify int/DB
              (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ _] (throw (ex-info "not asked for" {})))
-             (fetch-distinct-senders [_ _] (throw (ex-info "not asked for" {})))
-             (fetch-distinct-recipients [_ _] (throw (ex-info "not asked for" {})))
-             (fetch-header-categories [_ _] [])
              (fetch-emails [_ entity _]
                (let [page (get-in entity [:page :page])]
                  (swap! pages conj page)
@@ -1561,5 +1519,17 @@
     (is (= [50 21] @pages))
     (is (= [21 201 201] [(:page params) (:first-index params) (:last-index params)])
         "201 e-mails: page 21 shows the 201st, not \"491–201 of 201\"")
-    (is (false? (:show-column-filters? params))
-        "Without filters=on and no active column filter, the checklists are not computed")))
+    (is (false? (:show-column-filters? params)))))
+
+(deftest email-list-in-filter-mode-retains-selections-without-fetching-checklists
+  (let [db (reify int/DB
+             (fetch-categories [_] [])
+             (fetch-emails [_ entity _] {:data [{}] :page (get-in entity [:page :page]) :total 3}))
+        result (app/fetch-emails {:db db} {:filters "on" :page 2 :size 1
+                                           :subject-values ["Invoice"]
+                                           :from-keys-exclude ["a" "b"]
+                                           :category-ids ["n-a"]})]
+    (is (= {:show-column-filters? true :page 2 :subject-values ["Invoice"]
+            :from-keys-exclude ["a" "b"] :category-ids ["n-a"]}
+           (select-keys (:parameters result)
+                        [:show-column-filters? :page :subject-values :from-keys-exclude :category-ids])))))

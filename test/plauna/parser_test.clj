@@ -117,3 +117,21 @@ Tester\r
         email (parser/parse-email (java.io.ByteArrayInputStream. (.getBytes raw "UTF-8")))]
     (is (= [[:sender "bounce@mcsv.net"] [:from "news@shop.de"] [:receiver "me@example.com"]]
            (mapv (juxt :type :address) (:participants email))))))
+
+(deftest an-attached-message-never-supplies-the-text-for-classification
+  (let [raw (str "Message-ID: <outer@example.com>\r\n"
+                 "From: a@example.com\r\nTo: b@example.com\r\nSubject: Fwd\r\n"
+                 "MIME-Version: 1.0\r\n"
+                 "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n"
+                 "--outer\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOuter plain text\r\n"
+                 "--outer\r\nContent-Type: message/rfc822\r\n\r\n"
+                 "Message-ID: <inner@example.com>\r\nFrom: c@example.com\r\nSubject: Inner\r\n"
+                 "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+                 "<p>Inner html</p>\r\n"
+                 "--outer--\r\n")
+        email (parser/parse-email (java.io.ByteArrayInputStream. (.getBytes raw "UTF-8")))
+        inner (first (filter #(= "text/html" (:mime-type %)) (:body email)))]
+    (is (some? inner) "The attached message's part is still stored")
+    (is (= "attachment" (:content-disposition inner)))
+    (is (= "text/plain" (:mime-type (core-email/body-part-for-mime-type "text/html" email)))
+        "The outer plain text is the training text, not the attachment's HTML")))

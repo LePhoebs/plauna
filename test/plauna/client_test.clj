@@ -452,7 +452,8 @@
         trash (Mockito/mock IMAPFolder)
         marked (atom [])
         moved (atom [])]
-    (with-redefs [db/mark-email-expired! (fn [message-id folder] (swap! marked conj [message-id folder]))
+    (with-redefs [db/still-expired? (constantly true)
+                  db/mark-email-expired! (fn [message-id folder] (swap! marked conj [message-id folder]))
                   client/move-found-messages! (fn [_ _ found] (swap! moved conj (count found)) true)
                   ;; The mocked messages have no headers; the exact Message-ID check has its own test.
                   client/same-message-id? (constantly true)]
