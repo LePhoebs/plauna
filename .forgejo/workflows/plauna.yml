@@ -1,0 +1,54 @@
+name: Plauna – Image bauen und pushen
+
+# Runs only on the owner's private Forgejo. GitHub ignores .forgejo/, and with this directory present
+# Forgejo ignores .github/workflows (the upstream Docker Hub build).
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  # The image reference (registry/plauna) is a Forgejo Actions variable, not part of the repository:
+  # this repository is also published on GitHub, where the private registry must not appear.
+  IMAGE: ${{ vars.PLAUNA_IMAGE }}
+
+jobs:
+  image:
+    runs-on: docker   # label of the runner in its runner-config.yml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Image-Ziel vorhanden?
+        run: |
+          if [ -z "$IMAGE" ]; then
+            echo "Die Actions-Variable PLAUNA_IMAGE (Registry/plauna) fehlt - in Forgejo unter Einstellungen -> Actions -> Variablen anlegen."
+            exit 1
+          fi
+
+      - name: Docker erreichbar?
+        run: docker version
+
+      # The registry has no user accounts (the network decides); log in only when secrets exist.
+      - name: An der Registry anmelden
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [ -z "$REGISTRY_USER" ]; then
+            echo "Keine Zugangsdaten hinterlegt - Registry ohne Anmeldung"
+            exit 0
+          fi
+          echo "$REGISTRY_PASSWORD" | docker login "${IMAGE%%/*}" -u "$REGISTRY_USER" --password-stdin
+
+      # The Dockerfile's build stage runs the test suite (clojure -M:test): a failing test stops here.
+      - name: Testen und bauen (linux/amd64)
+        run: |
+          VERSION=$(git log -1 --format=%cd-%h --date=format:%Y.%m.%d)
+          docker build --platform linux/amd64 \
+            -t "$IMAGE:latest" -t "$IMAGE:$VERSION" -t "$IMAGE:${{ github.sha }}" .
+
+      - name: Pushen
+        run: |
+          VERSION=$(git log -1 --format=%cd-%h --date=format:%Y.%m.%d)
+          for tag in latest "$VERSION" "${{ github.sha }}"; do docker push "$IMAGE:$tag"; done
