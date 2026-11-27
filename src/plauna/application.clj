@@ -921,29 +921,126 @@
                 :else nil)]
     (when (and (some? n) (<= 1 n max-retention-days)) n)))
 
+(def default-archive-folder
+  "The holding folder of a category that moves its e-mails there without naming a folder."
+  "Temporary")
+
+(defn clean-archive-folder
+  "A trimmed folder name, or nil (the default-archive-folder) for a blank one or one with control
+   characters or the IMAP LIST wildcards * and %."
+  [folder]
+  (let [trimmed (some-> folder str str/trim)]
+    (when-not (or (str/blank? trimmed) (re-find #"[\p{Cntrl}*%]" trimmed))
+      trimmed)))
+
+(defn archive-folder-of
+  "The holding folder a category moves its e-mails to (a category row with :archive_folder)."
+  [category]
+  (or (clean-archive-folder (:archive_folder category)) default-archive-folder))
+
+(defn- same-folder?
+  "Folder names that may mean the same folder. IMAP only makes INBOX case-insensitive, but Gmail
+   labels and Exchange folders are case-insensitive throughout; refusing a holding folder too often
+   is harmless, letting a collision through is not."
+  [a b]
+  (= (str/lower-case (str/trim (str a))) (str/lower-case (str/trim (str b)))))
+
+(def trash-folder-names
+  "Last folder name segments (lower case) that mean the trash on servers without SPECIAL-USE."
+  #{"trash" "deleted" "deleted messages" "deleted items" "papierkorb" "gelöschte elemente" "gelöschte objekte"})
+
+(defn- trash-like?
+  "Whether a folder name ends in a well-known trash name ('Trash', 'INBOX.Trash', 'Papierkorb')."
+  [folder]
+  (contains? trash-folder-names (str/lower-case (or (last (str/split (str/trim (str folder)) #"[/.]")) ""))))
+
+(defn- category-folder-names
+  "The names a category's own folder can have: its destination folder, or the default
+   'Categories/<Name>' with either common hierarchy separator."
+  [{:keys [name destination_folder]}]
+  (if (str/blank? destination_folder)
+    (let [folder (str/capitalize (str/trim (str name)))]
+      #{(str "Categories/" folder) (str "Categories." folder)})
+    #{(str/trim destination_folder)}))
+
+(defn holding-folder-problem
+  "Why a category's holding folder cannot be used, as [text-key & args] for a message, or nil.
+   category is the submitted {:id :name :destination-folder :archive-days :archive-folder} (:id nil for
+   a new one), categories the stored rows and watched-folders the folders the connections watch for
+   new mail (blank: INBOX). A holding folder name must be usable (see clean-archive-folder) and must
+   not be INBOX or another watched folder, nor the folder of another category: the category folder
+   scan would give the e-mails moved there that category. For the same reason a category's own folder
+   must not be the holding folder of another category. Several categories may share one holding
+   folder, and a category may hold its e-mails in its own folder."
+  ([category categories] (holding-folder-problem category categories []))
+  ([{:keys [id name destination-folder archive-days archive-folder]} categories watched-folders]
+   (let [others (remove #(and (some? id) (= (str id) (str (:id %)))) categories)
+         holding (when (clean-retention-days archive-days) (archive-folder-of {:archive_folder archive-folder}))
+         own-folders (category-folder-names {:name name :destination_folder destination-folder})
+         watched (conj (set (map #(if (str/blank? %) "INBOX" (str/trim %)) watched-folders)) "INBOX")
+         in? (fn [folder folders] (some #(same-folder? folder %) folders))]
+     (or (when (and (not (str/blank? archive-folder)) (nil? (clean-archive-folder archive-folder)))
+           [:msg.holding-folder-invalid])
+         (when holding
+           (cond
+             (in? holding watched)
+             [:msg.holding-folder-is-watched holding]
+
+             ;; The server may empty its trash on its own, long before the days until the trash.
+             (trash-like? holding)
+             [:msg.holding-folder-is-trash holding]
+
+             :else
+             (when-let [other (first (filter #(in? holding (category-folder-names %)) others))]
+               [:msg.holding-folder-is-category-folder holding (:name other)])))
+         (when-let [other (first (filter #(and (clean-retention-days (:archive_days %))
+                                               (in? (archive-folder-of %) own-folders))
+                                         others))]
+           [:msg.folder-is-holding-folder (archive-folder-of other) (:name other)])))))
+
+(defn watched-folder-problem
+  "Why a connection cannot watch folder (blank: INBOX), as [text-key & args] for a message, or nil: it
+   must not be the holding folder of a category (see holding-folder-problem). categories are the
+   stored rows."
+  [folder categories]
+  (let [watched (if (str/blank? folder) "INBOX" (str/trim folder))]
+    (when-let [category (first (filter #(and (clean-retention-days (:archive_days %))
+                                             (same-folder? watched (archive-folder-of %)))
+                                       categories))]
+      [:msg.watched-folder-is-holding-folder watched (:name category)])))
+
+(defn- clean-archive [{:keys [archive-days archive-folder]}]
+  {:archive-days (clean-retention-days archive-days)
+   :archive-folder (clean-archive-folder archive-folder)})
+
 (defn create-new-category!
-  "options: {:flag-color :retention-days}, both optional and validated (see update-category!)."
+  "options: {:flag-color :retention-days :archive-days :archive-folder}, all optional and validated (see
+   update-category!)."
   ([context category destination-folder color] (create-new-category! context category destination-folder color {}))
-  ([context category destination-folder color {:keys [flag-color retention-days]}]
+  ([context category destination-folder color {:keys [flag-color retention-days] :as options}]
    (let [db (:db context)
          client (:client context)
          cleaned (when-not (str/blank? destination-folder) (str/trim destination-folder))]
-     (int/save-category db category cleaned (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days))
+     (int/save-category db category cleaned (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days)
+                        (clean-archive options))
      (doseq [connection-data (vals (int/connections client))]
        (int/create-category-directories! client connection-data [category])))))
 
 (defn update-category!
-  "Persist the destination folder, display color, flag color and retention of a category, and make sure
-   the folder exists on every active connection. A blank destination-folder restores the default
-   'Categories/<Name>' behaviour; an invalid or blank color falls back to default-category-color; an
-   unknown flag color means no flag and an invalid retention means keeping the e-mails forever.
-   Existing emails are neither moved nor flagged. options ({:flag-color :retention-days}) is required:
-   the form always submits both, and a missing value would silently erase the setting."
-  [context id category-name destination-folder color {:keys [flag-color retention-days]}]
+  "Persist the destination folder, display color, flag color, retention and holding folder of a
+   category, and make sure the folder exists on every active connection. A blank destination-folder
+   restores the default 'Categories/<Name>' behaviour; an invalid or blank color falls back to
+   default-category-color; an unknown flag color means no flag, an invalid retention means keeping
+   the e-mails forever and invalid archive days mean never moving them to the holding folder (a blank
+   or invalid archive folder means default-archive-folder). Existing emails are neither moved nor
+   flagged. options ({:flag-color :retention-days :archive-days :archive-folder}) is required: the form
+   always submits them, and a missing value would silently erase the setting."
+  [context id category-name destination-folder color {:keys [flag-color retention-days] :as options}]
   (let [db (:db context)
         client (:client context)
         cleaned (when-not (str/blank? destination-folder) (str/trim destination-folder))]
-    (int/update-category db id cleaned (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days))
+    (int/update-category db id cleaned (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days)
+                         (clean-archive options))
     (doseq [connection-data (vals (int/connections client))]
       (int/create-category-directories! client connection-data [category-name]))))
 

@@ -917,7 +917,7 @@
     (with-redefs [db/get-categories (fn [] [{:id 1 :name "parcels" :retention_days 30 :flag_color "orange"}
                                             {:id 2 :name "receipts" :retention_days 7 :flag_color nil}
                                             {:id 3 :name "newsletter" :retention_days nil}])
-                  db/expired-emails (fn [category-id cutoff]
+                  db/expired-emails (fn [category-id cutoff _]
                                       (swap! cutoffs assoc category-id cutoff)
                                       (case category-id
                                         1 [{:message-id "a" :folder "INBOX" :connection-id "c1"}
@@ -934,11 +934,44 @@
       (is (= #{1 2} (set (keys @cutoffs))) "A category without retention is never looked at")
       (is (<= (- now (* 30 86400) 5) (get @cutoffs 1) (- (+ now 5) (* 30 86400)))))))
 
+(deftest retention-moves-to-the-holding-folder-first
+  (let [archive-calls (atom [])
+        trash-calls (atom [])
+        archived-only (atom {})]
+    (with-redefs [db/get-categories (fn [] [{:id 1 :name "temp" :archive_days 3 :archive_folder nil :retention_days 30 :flag_color nil}
+                                            {:id 2 :name "parcels" :archive_days nil :retention_days 7 :flag_color "orange"}])
+                  db/archive-due-emails (fn [category-id _]
+                                          (case category-id
+                                            1 [{:message-id "a" :folder "Categories/Temp" :connection-id "c1"}]))
+                  db/expired-emails (fn [category-id _ archived-only?]
+                                      (swap! archived-only assoc category-id archived-only?)
+                                      (case category-id
+                                        ;; Moved to "Hold" before the category switched to the default folder.
+                                        1 [{:message-id "b" :folder "Hold" :connection-id "c1" :archived-at 1 :archived-folder "Hold"}]
+                                        2 [{:message-id "c" :folder "INBOX" :connection-id "c1" :archived-at nil :archived-folder nil}]))
+                  client/archive-due-emails! (fn [_ emails]
+                                               (swap! archive-calls into (map (juxt :message-id :archive-folder :category) emails))
+                                               {:archived (count emails)})
+                  client/trash-expired-emails! (fn [_ emails]
+                                                 (swap! trash-calls into (map #(select-keys % [:message-id :archive-folder :archived-only? :archived-at]) emails))
+                                                 {:trashed (count emails)})]
+      (is (= {:archived 1 :trashed 2} (server/run-retention!)))
+      (is (= [["a" "Temporary" "temp"]] @archive-calls) "Only a category with archive days moves, by default to Temporary")
+      (is (= {1 true 2 false} @archived-only) "With a holding folder only the e-mails in it are trashed")
+      (is (= #{{:message-id "b" :archive-folder "Hold" :archived-only? true}
+               {:message-id "c" :archived-only? false}}
+             (set @trash-calls))
+          "An e-mail in a holding folder is only taken from the one it was moved to, whatever the category says now"))))
+
 (deftest retention-summary-names-what-was-kept
   (is (= "2 moved to the trash, 1 kept because their flag was removed"
          (server/retention-summary-text {:trashed 2 :protected 1})))
   (is (= "0 moved to the trash, 4 kept because the account has no trash folder"
-         (server/retention-summary-text {:no-trash 4}))))
+         (server/retention-summary-text {:no-trash 4})))
+  (is (= "3 moved to the holding folder, 1 moved to the trash"
+         (server/retention-summary-text {:archived 3 :trashed 1})))
+  (is (= "0 moved to the trash, 2 kept because their holding folder could not be created"
+         (server/retention-summary-text {:no-holding-folder 2}))))
 
 (deftest flags-follow-a-category-change-without-a-move
   (let [applied (atom [])
@@ -1020,6 +1053,7 @@
   (is (false? (server/secret-redirected? "" nil [["evil.example" "imap.example"]])) "Without a stored secret (OAuth) nothing is asked")
   (let [updated (atom nil)]
     (with-redefs [db/get-connection (fn [_] {:id "c1" :host "imap.example" :user "me" :port 993 :secret "stored"})
+                  db/get-categories (constantly [])
                   db/update-connection (fn [c] (reset! updated c))]
       (let [response ((server/make-routes {})
                       {:request-method :put :uri "/admin/connections/c1"
@@ -1051,6 +1085,7 @@
     (with-redefs [db/get-connection (fn [_] {:id "c1" :host "imap.example" :user "me" :port 993 :security "ssl" :check-ssl-certs true
                                              :auth-type "oauth2" :auth-provider 3 :secret nil})
                   db/update-connection (fn [_] nil)
+                  db/get-categories (constantly [])
                   db/get-oauth-tokens (fn [_] {:refresh-token "r"})
                   db/delete-access-token (fn [id] (swap! deleted conj id))]
       (let [routes (server/make-routes {})
@@ -1296,6 +1331,71 @@
         (is (= "/categories" (get-in response [:headers "Location"])))
         (is (false? @updated) "No IMAP folder is created and nothing is saved")
         (is (= :msg.unknown-category (:key (last (server/take-messages!)))))))))
+
+(deftest a-holding-folder-that-is-another-category-s-folder-is-refused
+  (let [updated (atom false)
+        created (atom false)
+        categories [{:id 1 :name "parcels" :destination_folder nil}
+                    {:id 2 :name "temporary" :destination_folder nil}]]
+    (with-redefs [db/category-by-id (fn [id] (first (filter #(= id (:id %)) categories)))
+                  db/get-categories (constantly categories)
+                  db/get-connections (constantly [{:folder "INBOX"}])
+                  app/update-category! (fn [& _] (reset! updated true))
+                  app/create-new-category! (fn [& _] (reset! created true))]
+      (let [routes (server/make-routes {})
+            response (routes {:request-method :post :uri "/admin/categories/1" :headers {}
+                              :params {:name "parcels" :destination-folder "" :archive-days "3" :archive-folder "Categories/Temporary"}})]
+        (is (= 303 (:status response)))
+        (is (false? @updated) "Nothing is saved")
+        (is (= [:msg.holding-folder-is-category-folder ["Categories/Temporary" "temporary"]]
+               ((juxt :key :args) (last (server/take-messages!)))))
+        (routes {:request-method :post :uri "/admin/categories" :headers {}
+                 :params {:name "invoices" :archive-days "3" :archive-folder "inbox"}})
+        (is (false? @created))
+        (is (= :msg.holding-folder-is-watched (:key (last (server/take-messages!)))))
+        (routes {:request-method :post :uri "/admin/categories/1" :headers {}
+                 :params {:name "parcels" :destination-folder "" :archive-days "3" :archive-folder ""}})
+        (is (true? @updated) "The default Temporary is no category's folder here")))))
+
+(deftest saving-an-e-mail-of-the-clean-up-leaves-it-where-it-is
+  (let [moved (atom 0)
+        saved (atom 0)
+        placed? (atom true)]
+    (with-redefs [db/email-category-state (fn [_] {:category-id 4 :folder "Temporary" :connection-id "c1"})
+                  db/held? (fn [_] @placed?)
+                  server/enriched-email-by-message-id (fn [_] {})
+                  db/get-categories (constantly [{:id 4 :name "temp"} {:id 5 :name "work"}])
+                  app/move-email-to-category (fn [& _] (swap! moved inc) {:result :ok})
+                  server/save-metadata-form (fn [& _] (swap! saved inc))]
+      (let [routes (server/make-routes {})
+            save (fn [category] (routes {:request-method :post :uri "/metadata" :headers {}
+                                         :params {:message-id "<m@x>" :category category :move "on"}}))]
+        (save "4")
+        (is (= [0 1] [@moved @saved]) "Same category: saved, not pulled out of the holding folder")
+        (is (= :msg.e-mail-stays-in-holding-folder (:key (last (server/take-messages!)))) "And the user is told")
+        (save "5")
+        (is (= [1 2] [@moved @saved]) "A new category moves it as before")
+        (reset! placed? false)
+        (save "4")
+        (is (= [2 3] [@moved @saved]) "An e-mail the clean-up never held (or trashed: it is restored) moves as before")))))
+
+(deftest a-connection-must-not-watch-a-holding-folder
+  (let [added (atom false)
+        updated (atom false)]
+    (with-redefs [db/get-categories (constantly [{:id 1 :name "parcels" :archive_days 3 :archive_folder nil}])
+                  db/add-connection (fn [_] (reset! added true))
+                  db/update-connection (fn [_] (reset! updated true))
+                  db/get-connection (constantly {:id "c1" :host "h" :user "u" :secret "s" :security "ssl" :check-ssl-certs true})]
+      (let [routes (server/make-routes {})]
+        (routes {:request-method :post :uri "/admin/connections" :headers {}
+                 :params {:host "h" :user "u" :secret "s" :folder "temporary" :security "ssl" :port "993"}})
+        (is (false? @added))
+        (is (= [:msg.watched-folder-is-holding-folder ["temporary" "parcels"]]
+               ((juxt :key :args) (last (server/take-messages!)))))
+        (let [response (routes {:request-method :put :uri "/admin/connections/c1" :headers {}
+                                :params {:id "c1" :host "h" :user "u" :secret "" :folder "Temporary" :security "ssl" :check-ssl-certs "true"}})]
+          (is (= 400 (:status response)))
+          (is (false? @updated)))))))
 
 (deftest suggestion-counts-endpoint-returns-only-the-asked-methods
   (with-redefs [db/category-by-id (fn [id] (when (= 3 id) {:id 3 :name "Temporary"}))

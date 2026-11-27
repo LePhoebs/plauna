@@ -211,6 +211,7 @@
              ;; The right-hand sides see the old row: a re-save with the same category keeps its time.
              " categorized_at = CASE WHEN metadata.category IS excluded.category THEN metadata.categorized_at ELSE excluded.categorized_at END,"
              " expired_at = CASE WHEN metadata.category IS excluded.category THEN metadata.expired_at ELSE NULL END,"
+             " archived_at = CASE WHEN metadata.category IS excluded.category THEN metadata.archived_at ELSE NULL END,"
              " language = excluded.language,"
              " language_confidence = excluded.language_confidence,"
              " category = excluded.category,"
@@ -349,6 +350,7 @@
                          " ON DUPLICATE KEY UPDATE"
                          " categorized_at = IF(category <=> VALUES(category), categorized_at, VALUES(categorized_at)),"
                          " expired_at = IF(category <=> VALUES(category), expired_at, NULL),"
+                         " archived_at = IF(category <=> VALUES(category), archived_at, NULL),"
                          " language = VALUES(language), language_confidence = VALUES(language_confidence), category = VALUES(category), category_confidence = VALUES(category_confidence), connection_id = COALESCE(VALUES(connection_id), connection_id)")]
                    (mapcat (partial metadata-row now) chunk))))
          (jdbc/execute! conn
@@ -623,11 +625,11 @@
 
 (defn category-changed!
   "Record that an e-mail just got a different category: from now on it is an e-mail of the new
-   category. Its retention counts from now (categorized_at), and a retention mark from the previous
-   category is cleared, so the new category's retention and flag handling see it again."
+   category. Its retention counts from now (categorized_at), and a retention or archive mark from the
+   previous category is cleared, so the new category's retention and flag handling see it again."
   [message-id]
   (jdbc/execute! (ds) (honey/format {:update :metadata
-                                     :set    {:expired-at nil :categorized-at (epoch-seconds)}
+                                     :set    {:expired-at nil :archived-at nil :categorized-at (epoch-seconds)}
                                      :where  [:= :message-id message-id]})))
 
 (defn update-metadata-category
@@ -639,13 +641,13 @@
     (fn []
       (if (mariadb?)
         (jdbc/execute! (ds)
-          ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL"
+          ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at, archived_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL, NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL, archived_at = NULL"
            message_id category confidence])
         (jdbc/execute! (ds) (-> (insert-into :metadata)
                                 (values [{:message_id message_id :category category :category_modified (sql-now) :category_confidence confidence
-                                          :categorized_at (epoch-seconds) :expired_at nil}])
+                                          :categorized_at (epoch-seconds) :expired_at nil :archived_at nil}])
                                 (upsert (-> (on-conflict :message_id)
-                                            (do-update-set :category :category_modified :category_confidence :categorized_at :expired_at)))
+                                            (do-update-set :category :category_modified :category_confidence :categorized_at :expired_at :archived_at)))
                                 (honey/format)))))))
 
 (defn update-metadata-language [message_id language confidence]
@@ -731,7 +733,8 @@
                                            :where [:and [:= :metadata.connection-id connection-id]
                                                    [:= :metadata.folder folder]
                                                    [:<> :metadata.category nil]
-                                                   [:= :metadata.expired-at nil]]
+                                                   [:= :metadata.expired-at nil]
+                                                   [:= :metadata.archived-at nil]]
                                            :order-by [[:headers.date :desc]]})
                        builder-function-kebab)))
 
@@ -744,8 +747,9 @@
                                                     [[:sum [:case [:<> :category nil] [:inline 1] :else [:inline 0]]] :categorized]
                                                     [[:sum [:case [:= :category nil] [:inline 1] :else [:inline 0]]] :uncategorized]]
                                            :from [:metadata]
-                                           ;; E-mails the retention moved to the trash are not offered for moving.
-                                           :where [:and [:= :connection-id connection-id] [:<> :folder nil] [:= :expired-at nil]]
+                                           ;; E-mails the retention moved to the trash or to the holding folder
+                                           ;; are not offered for moving.
+                                           :where [:and [:= :connection-id connection-id] [:<> :folder nil] [:= :expired-at nil] [:= :archived-at nil]]
                                            :group-by [:folder]
                                            :order-by [[:folder :asc]]})
                        builder-function-kebab)))
@@ -1024,11 +1028,12 @@
         (jdbc/execute! (ds) (honey/format {:select [:headers.message-id]
                                            :from [:parse-batch-emails]
                                            :join [:headers [:= :headers.message-id :parse-batch-emails.message-id]]
-                                           ;; An e-mail the retention moved to the trash stays there: moving the
-                                           ;; batch must not pull it out again.
+                                           ;; An e-mail the retention moved to the trash or to the holding folder
+                                           ;; stays there: moving the batch must not pull it out again.
                                            :left-join [:metadata [:= :metadata.message-id :headers.message-id]]
                                            :where [:and [:= :parse-batch-emails.batch-id batch-id]
-                                                   [:= :metadata.expired-at nil]]
+                                                   [:= :metadata.expired-at nil]
+                                                   [:= :metadata.archived-at nil]]
                                            :order-by [[:headers.date :desc]]})
                        builder-function-kebab)))
 
@@ -1057,9 +1062,11 @@
   ([category destination-folder] (create-category category destination-folder nil))
   ([category destination-folder color] (create-category category destination-folder color nil nil))
   ([category destination-folder color flag-color retention-days]
+   (create-category category destination-folder color flag-color retention-days {}))
+  ([category destination-folder color flag-color retention-days {:keys [archive-days archive-folder]}]
    (jdbc/execute! (ds) (honey/format {:insert-into :categories
-                                      :columns [:name :destination_folder :color :flag_color :retention_days]
-                                      :values [[category destination-folder color flag-color retention-days]]}))))
+                                      :columns [:name :destination_folder :color :flag_color :retention_days :archive_days :archive_folder]
+                                      :values [[category destination-folder color flag-color retention-days archive-days archive-folder]]}))))
 
 (defn delete-category-by-id
   "Delete a category and, in the same transaction, clear it from every metadata row that still
@@ -1070,43 +1077,92 @@
     (jdbc/execute! tx ["UPDATE metadata SET category = NULL, category_confidence = NULL WHERE category = ?" id])
     (jdbc/execute! tx ["DELETE FROM categories WHERE id = ?" id])))
 
-(defn update-category [id destination-folder color flag-color retention-days]
-  (jdbc/execute! (ds) (honey/format {:update :categories
-                                     :set    {:destination_folder destination-folder :color color
-                                              :flag_color flag-color :retention_days retention-days}
-                                     :where  [:= :id id]})))
+(defn update-category
+  ([id destination-folder color flag-color retention-days]
+   (update-category id destination-folder color flag-color retention-days {}))
+  ([id destination-folder color flag-color retention-days {:keys [archive-days archive-folder]}]
+   (jdbc/execute! (ds) (honey/format {:update :categories
+                                      :set    {:destination_folder destination-folder :color color
+                                               :flag_color flag-color :retention_days retention-days
+                                               :archive_days archive-days :archive_folder archive-folder}
+                                      :where  [:= :id id]}))))
 
-(def ^:private retention-date [:coalesce :metadata.categorized-at :headers.date])
+;; An e-mail in the holding folder counts from its move there; older rows without categorized_at use
+;; the e-mail's date.
+(def ^:private retention-date [:coalesce :metadata.archived-at :metadata.categorized-at :headers.date])
 
-(defn- expired-email-query [category-id cutoff]
+(def ^:private category-date [:coalesce :metadata.categorized-at :headers.date])
+
+(defn- located-category-emails [category-id]
   {:from :metadata
    :join [:headers [:= :headers.message-id :metadata.message-id]]
    :where [:and [:= :metadata.category category-id]
-           ;; Older rows without categorized_at use the e-mail's date.
-           [:< retention-date cutoff]
            [:= :metadata.expired-at nil]
            [:<> :metadata.folder nil]
            [:<> :metadata.connection-id nil]]})
 
+(defn- expired-email-query [category-id cutoff archived-only?]
+  (cond-> (update (located-category-emails category-id) :where conj [:< retention-date cutoff])
+    ;; With a holding folder, the trash only takes what went through it.
+    archived-only? (update :where conj [:<> :metadata.archived-at nil])))
+
 (defn expired-emails
-  "The stored e-mails of a category that got it before cutoff (epoch seconds; see category-changed!) and
-   that Plauna has not moved to the trash yet and whose location is known:
-   [{:message-id :folder :connection-id}], oldest first.
-   E-mails without a recorded folder or account are left out: Plauna cannot tell where they are."
-  [category-id cutoff]
-  (jdbc/execute! (ds) (honey/format (assoc (expired-email-query category-id cutoff)
-                                         :select [:metadata.message-id :metadata.folder :metadata.connection-id]
-                                         :order-by [[retention-date :asc]]))
-                 builder-function-kebab))
+  "The stored e-mails of a category whose retention started before cutoff (epoch seconds) and that
+   Plauna has not moved to the trash yet and whose location is known:
+   [{:message-id :folder :connection-id :archived-at :archived-folder}], oldest first. The retention starts when the
+   e-mail was moved to the holding folder (archived_at), otherwise when it got the category (see
+   category-changed!). With archived-only? (a category with a holding folder) only e-mails that are
+   in the holding folder count. E-mails without a recorded folder or account are left out: Plauna
+   cannot tell where they are."
+  ([category-id cutoff] (expired-emails category-id cutoff false))
+  ([category-id cutoff archived-only?]
+   (jdbc/execute! (ds) (honey/format (assoc (expired-email-query category-id cutoff archived-only?)
+                                            :select [:metadata.message-id :metadata.folder :metadata.connection-id :metadata.archived-at :metadata.archived-folder]
+                                            :order-by [[retention-date :asc]]))
+                  builder-function-kebab)))
 
 (defn still-expired?
   "Check that the selected candidate is still expired in the same category, account and folder."
-  [{:keys [message-id category-id cutoff connection-id folder]}]
-  (let [sql (honey/format (-> (expired-email-query category-id cutoff)
+  [{:keys [message-id category-id cutoff archived-only? connection-id folder]}]
+  (let [sql (honey/format (-> (expired-email-query category-id cutoff archived-only?)
                               (assoc :select [:metadata.folder :metadata.connection-id])
                               (update :where conj [:= :metadata.message-id message-id])))
         current (jdbc/execute-one! (ds) sql builder-function-kebab)]
     (= {:folder folder :connection-id connection-id} current)))
+
+(defn- archive-due-query [category-id cutoff]
+  (update (located-category-emails category-id) :where conj
+          [:= :metadata.archived-at nil]
+          [:< category-date cutoff]))
+
+(defn archive-due-emails
+  "The stored e-mails of a category that got it before cutoff (epoch seconds), that are neither in the
+   holding folder nor in the trash yet and whose location is known: [{:message-id :folder
+   :connection-id :archived-folder}], oldest first. :archived-folder is the holding folder Plauna
+   moved the e-mail to before a later category change, nil when it never did."
+  [category-id cutoff]
+  (jdbc/execute! (ds) (honey/format (assoc (archive-due-query category-id cutoff)
+                                           :select [:metadata.message-id :metadata.folder :metadata.connection-id :metadata.archived-folder]
+                                           :order-by [[category-date :asc]]))
+                 builder-function-kebab))
+
+(defn still-archive-due?
+  "Check that the selected candidate is still due for the holding folder in the same category, account
+   and folder."
+  [{:keys [message-id category-id cutoff connection-id folder]}]
+  (let [sql (honey/format (-> (archive-due-query category-id cutoff)
+                              (assoc :select [:metadata.folder :metadata.connection-id])
+                              (update :where conj [:= :metadata.message-id message-id])))
+        current (jdbc/execute-one! (ds) sql builder-function-kebab)]
+    (= {:folder folder :connection-id connection-id} current)))
+
+(defn mark-email-archived!
+  "Record that an e-mail was moved to its category's holding folder. Its retention counts from now, and
+   the trash takes it only from this folder (archived_folder), whatever the category says later."
+  [message-id archive-folder]
+  (jdbc/execute! (ds) (honey/format {:update :metadata
+                                     :set    {:folder archive-folder :archived-at (epoch-seconds) :archived-folder archive-folder}
+                                     :where  [:= :message-id message-id]})))
 
 (defn mark-email-expired!
   "Record that an e-mail was moved to the trash folder because its category's retention ran out."
@@ -1115,11 +1171,34 @@
                                      :set    {:folder trash-folder :expired-at (epoch-seconds)}
                                      :where  [:= :message-id message-id]})))
 
+(defn held?
+  "Whether the clean-up moved the stored e-mail to a holding folder (and not on to the trash) and it
+   still has the category it had then."
+  [message-id]
+  (some? (jdbc/execute-one! (ds) (honey/format {:select [:message-id]
+                                                :from :metadata
+                                                :where [:and [:= :message-id message-id]
+                                                        [:<> :archived-at nil]
+                                                        [:= :expired-at nil]]})
+                            builder-function-kebab)))
+
+(defn placed-by-clean-up?
+  "Whether the clean-up moved the stored e-mail to a holding folder or the trash and it still has the
+   category it had then."
+  [message-id]
+  (some? (jdbc/execute-one! (ds) (honey/format {:select [:message-id]
+                                                :from :metadata
+                                                :where [:and [:= :message-id message-id]
+                                                        [:or [:<> :archived-at nil] [:<> :expired-at nil]]]})
+                            builder-function-kebab)))
+
 (defn categorized-email-locations
-  "Where the stored e-mails of a category live: [{:message-id :folder :connection-id}] for every e-mail
-   with a recorded folder and account that has not been moved to the trash."
+  "Where the stored e-mails of a category live: [{:message-id :folder :connection-id :archived-folder}]
+   for every e-mail with a recorded folder and account that has not been moved to the trash.
+   :archived-folder is the holding folder Plauna moved the e-mail to, nil when it was not moved there."
   [category-id]
-  (jdbc/execute! (ds) (honey/format {:select [:message-id :folder :connection-id]
+  (jdbc/execute! (ds) (honey/format {:select [:message-id :folder :connection-id
+                                              [[:case [:<> :archived-at nil] :archived-folder :else nil] :archived-folder]]
                                      :from :metadata
                                      :where [:and [:= :category category-id]
                                              [:= :expired-at nil]
@@ -1546,8 +1625,8 @@
   (fetch-distinct-recipients [_ other-filters-where] (distinct-recipients other-filters-where))
   (fetch-header-categories [_ other-filters-where] (distinct-header-categories other-filters-where))
   (fetch-emails [_ entity customization] (fetch-data entity customization))
-  (save-category [_ category-name destination-folder color flag-color retention-days] (create-category category-name destination-folder color flag-color retention-days))
-  (update-category [_ id destination-folder color flag-color retention-days] (update-category id destination-folder color flag-color retention-days))
+  (save-category [_ category-name destination-folder color flag-color retention-days archive] (create-category category-name destination-folder color flag-color retention-days archive))
+  (update-category [_ id destination-folder color flag-color retention-days archive] (update-category id destination-folder color flag-color retention-days archive))
   (update-email-folder [_ message-id folder] (update-email-folder message-id folder))
   (email-exists? [_ message-id] (email-exists? message-id))
   (record-parse-batch-email [_ batch-id message-id] (record-parse-batch-email! batch-id message-id))

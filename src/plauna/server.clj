@@ -711,7 +711,8 @@
   (let [id (:id category)
         tab (get category-tabs (:tab params) "suggestions")
         flag (first (filter #(= (:flag_color category) (:id %)) (markup/flag-colors)))
-        base {:category (assoc category :flag_hex (:hex flag) :flag_label (:label flag))
+        base {:category (assoc category :flag_hex (:hex flag) :flag_label (:label flag)
+                               :archive_folder_name (app/archive-folder-of category))
               :email-count (app/category-email-count context id)
               :tab tab}]
     (markup/category-page
@@ -1053,38 +1054,72 @@
       (doto (Thread. ^Runnable runnable "plauna-retention-scheduler")
         (.setDaemon true)))))
 
-(defn retention-summary-text [{:keys [trashed protected skipped missing elsewhere failed offline no-trash]}]
-  (st/join ", " (remove nil? [(str (or trashed 0) " moved to the trash")
+(defn retention-summary-text [{:keys [archived trashed protected skipped missing elsewhere failed offline no-trash no-holding-folder]}]
+  (st/join ", " (remove nil? [(when (pos? (or archived 0)) (str archived " moved to the holding folder"))
+                             (str (or trashed 0) " moved to the trash")
                              (when (pos? (or protected 0)) (str protected " kept because their flag was removed"))
                              (when (pos? (or skipped 0)) (str skipped " kept because their category, location or expiry changed"))
-                             (when (pos? (or elsewhere 0)) (str elsewhere " kept because they are not in their category's folder"))
+                             (when (pos? (or elsewhere 0)) (str elsewhere " kept because they are not in the folder the clean-up works on"))
                              (when (pos? (or missing 0)) (str missing " no longer in their folder"))
                              (when (pos? (or offline 0)) (str offline " waiting for a disconnected account"))
                              (when (pos? (or no-trash 0)) (str no-trash " kept because the account has no trash folder"))
+                             (when (pos? (or no-holding-folder 0)) (str no-holding-folder " kept because their holding folder could not be created"))
                              (when (pos? (or failed 0)) (str failed " failed"))])))
 
+(defn- archive-candidates
+  "The e-mails that have been in a category with a holding folder for its archive days."
+  [categories now]
+  (into []
+        (mapcat (fn [{:keys [id name archive_days flag_color] :as category}]
+                  (when-let [days (app/clean-retention-days archive_days)]
+                    (let [cutoff (- now (* 86400 (long days)))
+                          protect? (some? (flags/valid-color flag_color))
+                          archive-folder (app/archive-folder-of category)]
+                      (map #(assoc % :protect? protect? :category name :category-id id :cutoff cutoff
+                                     :archive-folder archive-folder)
+                           (db/archive-due-emails id cutoff))))))
+        categories))
+
+(defn- trash-candidates
+  "The e-mails whose category's retention has run out. In a category with a holding folder only the
+   e-mails in it count, and their days start with the move there."
+  [categories now]
+  (into []
+        (mapcat (fn [{:keys [id name retention_days archive_days flag_color]}]
+                  (when-let [days (app/clean-retention-days retention_days)]
+                    (let [cutoff (- now (* 86400 (long days)))
+                          protect? (some? (flags/valid-color flag_color))
+                          archived-only? (some? (app/clean-retention-days archive_days))]
+                      (map (fn [email]
+                             (cond-> (-> email
+                                         (dissoc :archived-at :archived-folder)
+                                         (assoc :protect? protect? :category name :category-id id :cutoff cutoff
+                                                :archived-only? archived-only?))
+                               ;; Plauna put it into a holding folder: only that folder is cleaned up -
+                               ;; the one it went to, also when the category names another one by now.
+                               (some? (:archived-at email)) (assoc :archive-folder (:archived-folder email))))
+                           (db/expired-emails id cutoff archived-only?))))))
+        categories))
+
 (defn run-retention!
-  "Move every e-mail whose category's retention has run out to the trash of its account. The age is
-   counted from when the e-mail got its category (see db/expired-emails). When the category also sets a flag color, an e-mail whose flag the
-   user removed in the mail client is kept: taking the flag away is the way to keep one. Plauna keeps
-   the e-mail in its own database as a training example. Returns the summed counts, or nil when a run
-   is already in progress."
+  "Move the e-mails of a category with a holding folder there once they have had the category for its
+   archive days, then move every e-mail whose category's retention has run out to the trash of its
+   account. The retention is counted from the move to the holding folder, otherwise from when the
+   e-mail got its category (see db/expired-emails). When the category also sets a flag color, an
+   e-mail whose flag the user removed in the mail client is kept: taking the flag away is the way to
+   keep one. Plauna keeps the e-mail in its own database as a training example. Returns the summed
+   counts, or nil when a run is already in progress."
   []
   (when (compare-and-set! retention-running false true)
     (try
       (let [now (quot (System/currentTimeMillis) 1000)
-            expired (into []
-                          (mapcat (fn [{:keys [id name retention_days flag_color]}]
-                                    (when-let [days (app/clean-retention-days retention_days)]
-                                      (let [cutoff (- now (* 86400 (long days)))
-                                            protect? (some? (flags/valid-color flag_color))]
-                                        (map #(assoc % :protect? protect? :category name :category-id id :cutoff cutoff)
-                                             (db/expired-emails id cutoff))))))
-                          (db/get-categories))
+            categories (db/get-categories)
             ;; One dedicated connection per account for the e-mails of every category.
-            totals (per-connection expired client/trash-expired-emails!)]
+            archived (per-connection (archive-candidates categories now) client/archive-due-emails!)
+            trashed (per-connection (trash-candidates categories now) client/trash-expired-emails!)
+            totals (merge-with + archived trashed)]
         ;; E-mails that are kept stay in the list and are counted on every run: only report real work.
-        (if (some pos? (vals (select-keys totals [:trashed :skipped :failed :no-trash])))
+        (if (some pos? (vals (select-keys totals [:archived :trashed :skipped :failed :no-trash :no-holding-folder])))
           (t/log! :info ["Retention run:" (retention-summary-text totals)])
           (t/log! :debug "Retention run: no expired e-mails."))
         totals)
@@ -2294,10 +2329,15 @@
      (if-let [problem (app/category-name-problem (:name params) (map :name (db/get-categories)))]
        (do (add-to-messages {:type :alert :content problem})
            (redirect "/categories" 303))
-       (do (app/create-new-category! context (st/trim (:name params)) (:destination-folder params) (:color params)
-                                     {:flag-color (:flag-color params) :retention-days (:retention-days params)})
-           (analysis/clear-reference-cache!)
-           (redirect "/categories" 303))))
+       (if-let [[k & args] (app/holding-folder-problem {:name (st/trim (:name params)) :destination-folder (:destination-folder params)
+                                                         :archive-days (:archive-days params) :archive-folder (:archive-folder params)}
+                                                        (db/get-categories) (map :folder (db/get-connections)))]
+         (do (add-to-messages (apply message :alert k args))
+             (redirect "/categories" 303))
+         (do (app/create-new-category! context (st/trim (:name params)) (:destination-folder params) (:color params)
+                                       (select-keys params [:flag-color :retention-days :archive-days :archive-folder]))
+             (analysis/clear-reference-cache!)
+             (redirect "/categories" 303)))))
 
    (comp/POST "/admin/categories/clean-up" {}
      (add-to-messages (if (start-manual-retention!)
@@ -2329,20 +2369,32 @@
                ;; A form rendered before these fields existed (a tab left open across an update) must not
                ;; erase them.
                new-color (if (contains? params :flag-color) (:flag-color params) old-color)
-               retention-days (if (contains? params :retention-days) (:retention-days params) (:retention_days old-category))]
-           (app/update-category! context (:id route-params) (:name params) (:destination-folder params) (:color params)
-                                 {:flag-color new-color :retention-days retention-days})
-           ;; A category that stops flagging takes its flags away. A new color is not pushed onto existing
-           ;; e-mails automatically: that would re-flag the ones the user unflagged to keep them.
-           (when (and (some? old-color) (nil? (flags/valid-color new-color)))
-             (let [flagged (mapv #(assoc % :flag :clear) (db/categorized-email-locations id))]
-               (when (seq flagged)
-                 (async/thread
-                   (try (per-connection flagged client/apply-flags!)
-                        (catch Throwable e (t/log! {:level :warn :error e} "Could not remove the flags of the category")))))))
-           (analysis/clear-reference-cache!)
-           (add-to-messages {:type :success :key :category.saved})
-           (redirect-to-referer request)))))
+               kept (fn [param column] (if (contains? params param) (get params param) (get old-category column)))
+               archive-days (kept :archive-days :archive_days)
+               archive-folder (kept :archive-folder :archive_folder)]
+           (if-let [[k & args] (app/holding-folder-problem {:id id :name (:name old-category) :destination-folder (:destination-folder params)
+                                                             :archive-days archive-days :archive-folder archive-folder}
+                                                            (db/get-categories) (map :folder (db/get-connections)))]
+             ;; Nothing is saved: the form keeps the stored values, the message says what to change.
+             (do (add-to-messages (apply message :alert k args))
+                 (redirect-to-referer request))
+             (do
+               (app/update-category! context (:id route-params) (:name params) (:destination-folder params) (:color params)
+                                     {:flag-color new-color
+                                      :retention-days (kept :retention-days :retention_days)
+                                      :archive-days archive-days
+                                      :archive-folder archive-folder})
+               ;; A category that stops flagging takes its flags away. A new color is not pushed onto existing
+               ;; e-mails automatically: that would re-flag the ones the user unflagged to keep them.
+               (when (and (some? old-color) (nil? (flags/valid-color new-color)))
+                 (let [flagged (mapv #(assoc % :flag :clear) (db/categorized-email-locations id))]
+                   (when (seq flagged)
+                     (async/thread
+                       (try (per-connection flagged client/apply-flags!)
+                            (catch Throwable e (t/log! {:level :warn :error e} "Could not remove the flags of the category")))))))
+               (analysis/clear-reference-cache!)
+               (add-to-messages {:type :success :key :category.saved})
+               (redirect-to-referer request)))))))
 
    (comp/DELETE "/admin/categories/:id" {route-params :route-params}
      (let [id (Integer/parseInt (:id route-params))
@@ -2399,7 +2451,14 @@
    (comp/POST "/metadata" request
      ;; The n/a category is submitted as a blank string; only enter the move branch for a real
      ;; category, otherwise just save (clearing the category never moves the email).
-     (if (and (some? (:move (:params request))) (seq (:category (:params request))))
+     (if (and (some? (:move (:params request))) (seq (:category (:params request)))
+              ;; Saving an e-mail the clean-up moved to a holding folder without changing its category
+              ;; (only its language, say) must not pull it back into the category folder, where the
+              ;; clean-up would never find it again. (One in the trash is restored as before.)
+              (not (and (= (parse-long (str (:category (:params request))))
+                           (:category-id (db/email-category-state (:message-id (:params request)))))
+                        (db/held? (:message-id (:params request)))
+                        (do (add-to-messages (message :info :msg.e-mail-stays-in-holding-folder)) true))))
        (let [message-id (:message-id (:params request))
              email-before-update (enriched-email-by-message-id message-id)
              new-category-id (Integer/parseInt (:category (:params request)))
@@ -2539,8 +2598,10 @@
            config {:host (get params :host) :user (get params :user) :secret (get params :secret) :folder (get params :folder) :debug (= "true" (get params :debug)) :security (get params :security) :port (when (seq (get params :port)) (Integer/parseInt (get params :port))) :check-ssl-certs (= "true" (get params :check-ssl-certs))
                    :auth-type (get params :auth-type) :auth-provider (when (seq (get params :auth-provider)) (Integer/parseInt (get params :auth-provider)))}
            id (client/id-from-config config)]
-       (db/add-connection (merge config {:id id}))
-       (redirect-request request)))
+       (if-let [[k & args] (app/watched-folder-problem (:folder config) (db/get-categories))]
+         (redirect-request request (apply message :alert k args))
+         (do (db/add-connection (merge config {:id id}))
+             (redirect-request request)))))
 
    (comp/DELETE "/admin/connections/:id" request
      (let [id (get (:params request) :id)]
@@ -2639,9 +2700,17 @@
                          [(:user params) (:user existing)]
                          [(:security params) (:security existing)]
                          [(= "true" (:check-ssl-certs params)) (true? (:check-ssl-certs existing))]]
-           token-pairs (conj server-pairs [(:auth-provider params) (:auth-provider existing)])]
-       (if (secret-redirected? (:secret params) (:secret existing) server-pairs)
+           token-pairs (conj server-pairs [(:auth-provider params) (:auth-provider existing)])
+           ;; A folder that is a category's holding folder would take every archived e-mail in as new mail.
+           [problem & problem-args] (app/watched-folder-problem (:folder params) (db/get-categories))]
+       (cond
+         (some? problem)
+         {:status 400 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body (i18n/t problem problem-args)}
+
+         (secret-redirected? (:secret params) (:secret existing) server-pairs)
          secret-redirected-response
+
+         :else
          (do (db/update-connection (connection-update-from-params params existing))
              (when (target-changed? token-pairs)
                (forget-oauth-tokens! [(:id params)]))

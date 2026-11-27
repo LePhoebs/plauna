@@ -25,6 +25,10 @@
             <option value="" selected>{% t category.no-flag %}</option>
             {% for flag in flag-colors %}<option value="{{flag.id}}">⚑ {{flag.label}}</option>{% endfor %}
           </select></label>
+        <label class="flex flex-col gap-1" for="new-category-archive-days"><span class="text-xs">{% t category.archive-days-label %}</span>
+          <input id="new-category-archive-days" class="input w-40" type="number" min="1" max="3650" name="archive-days" value="" placeholder="{% t category.never-move %}"></label>
+        <label class="flex flex-col gap-1" for="new-category-archive-folder"><span class="text-xs">{% t category.archive-folder-label %}</span>
+          <input id="new-category-archive-folder" class="input w-40" name="archive-folder" value="" placeholder="Temporary"></label>
         <label class="flex flex-col gap-1" for="new-category-retention"><span class="text-xs">{% t category.retention-label %}</span>
           <input id="new-category-retention" class="input w-40" type="number" min="1" max="3650" name="retention-days" value="" placeholder="{% t category.keep-forever %}"></label>
       </div>
@@ -41,7 +45,8 @@
       <a class="font-semibold link link-hover" href="/categories/{{category.id}}">{{category.name}}</a>
       <span class="text-xs text-base-content/70">{% t category.email-count category.email_count %}</span>
       <span class="text-xs text-base-content/70">{% if category.destination_folder %}{% t category.folder category.destination_folder %}{% else %}{% t category.folder-default category.name %}{% endif %}</span>
-      {% if category.retention_days %}<span class="badge badge-ghost badge-sm" title="{% t category.retention category.retention_days %}">{{category.retention_days}} d</span>{% endif %}
+      {% if category.archive_days %}<span class="badge badge-ghost badge-sm" title="{% t category.archive category.archive_days category.archive_folder_name %}">→ {{category.archive_folder_name}} {{category.archive_days}} d</span>{% endif %}
+      {% if category.retention_days %}<span class="badge badge-ghost badge-sm" title="{% if category.archive_days %}{% t category.retention-after-archive category.retention_days %}{% else %}{% t category.retention category.retention_days %}{% endif %}">{{category.retention_days}} d</span>{% endif %}
       {% if category.flag_hex %}<span style="color: {{category.flag_hex}};" title="{% t category.flag category.flag_label %}">⚑</span>{% endif %}
       <span class="flex gap-1 ml-auto">
         <a class="btn btn-ghost btn-xs" href="/categories/{{category.id}}">{% t category.tab-suggestions %}</a>

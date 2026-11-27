@@ -154,7 +154,7 @@
 (deftest create-a-category
   (let [db-called (atom false)
         client-called (atom false)
-        database (reify int/DB (save-category [_ _ _ _ _ _] (swap! db-called (fn [_] true))))
+        database (reify int/DB (save-category [_ _ _ _ _ _ _] (swap! db-called (fn [_] true))))
         client (reify int/EmailClient
                  (connections [_] {"does not matter" "some-data"})
                  (create-category-directories! [_ _ _] (swap! client-called (fn [_] true))))]
@@ -165,7 +165,7 @@
 
 (deftest create-category-passes-through-a-valid-color
   (let [captured-color (atom :not-called)
-        database (reify int/DB (save-category [_ _ _ color _ _] (reset! captured-color color)))
+        database (reify int/DB (save-category [_ _ _ color _ _ _] (reset! captured-color color)))
         client (reify int/EmailClient
                  (connections [_] {})
                  (create-category-directories! [_ _ _] nil))]
@@ -175,7 +175,7 @@
 
 (deftest create-category-drops-an-invalid-color
   (let [captured-color (atom :not-called)
-        database (reify int/DB (save-category [_ _ _ color _ _] (reset! captured-color color)))
+        database (reify int/DB (save-category [_ _ _ color _ _ _] (reset! captured-color color)))
         client (reify int/EmailClient
                  (connections [_] {})
                  (create-category-directories! [_ _ _] nil))]
@@ -187,7 +187,7 @@
 
 (deftest update-category-passes-through-destination-and-color
   (let [captured (atom nil)
-        database (reify int/DB (update-category [_ id destination-folder color _ _] (reset! captured [id destination-folder color])))
+        database (reify int/DB (update-category [_ id destination-folder color _ _ _] (reset! captured [id destination-folder color])))
         client (reify int/EmailClient
                  (connections [_] {})
                  (create-category-directories! [_ _ _] nil))]
@@ -1360,8 +1360,8 @@
 (deftest category-flag-and-retention-are-validated-before-saving
   (let [captured (atom nil)
         database (reify int/DB
-                   (save-category [_ _ _ _ flag-color retention-days] (reset! captured [:save flag-color retention-days]))
-                   (update-category [_ _ _ _ flag-color retention-days] (reset! captured [:update flag-color retention-days])))
+                   (save-category [_ _ _ _ flag-color retention-days _] (reset! captured [:save flag-color retention-days]))
+                   (update-category [_ _ _ _ flag-color retention-days _] (reset! captured [:update flag-color retention-days])))
         client (reify int/EmailClient
                  (connections [_] {})
                  (create-category-directories! [_ _ _] nil))
@@ -1372,6 +1372,62 @@
     (is (= [:update nil nil] @captured) "An unknown color means no flag, an invalid retention keeps forever")
     (app/update-category! context "3" "Parcels" "INBOX" nil {:flag-color "" :retention-days ""})
     (is (= [:update nil nil] @captured) "Blank fields mean no flag and keeping forever")))
+
+(deftest category-holding-folder-is-validated-before-saving
+  (let [captured (atom nil)
+        database (reify int/DB
+                   (save-category [_ _ _ _ _ _ archive] (reset! captured [:save archive]))
+                   (update-category [_ _ _ _ _ _ archive] (reset! captured [:update archive])))
+        client (reify int/EmailClient
+                 (connections [_] {})
+                 (create-category-directories! [_ _ _] nil))
+        context {:db database :client client}]
+    (app/create-new-category! context "Temp" nil nil {:archive-days "3" :archive-folder " Temporary "})
+    (is (= [:save {:archive-days 3 :archive-folder "Temporary"}] @captured))
+    (app/update-category! context "3" "Temp" nil nil {:archive-days "0" :archive-folder ""})
+    (is (= [:update {:archive-days nil :archive-folder nil}] @captured) "Invalid days never move, a blank folder means the default")
+    (app/update-category! context "3" "Temp" nil nil {:archive-days "3" :archive-folder "Bad*"})
+    (is (= [:update {:archive-days 3 :archive-folder nil}] @captured) "A LIST wildcard is not a folder name"))
+  (is (= "Temporary" (app/archive-folder-of {:archive_folder nil})))
+  (is (= "Temporary" (app/archive-folder-of {:archive_folder "  "})))
+  (is (= "Archive/Short" (app/archive-folder-of {:archive_folder "Archive/Short"}))))
+
+(deftest holding-folders-stay-out-of-inbox-and-category-folders
+  (let [categories [{:id 1 :name "parcels" :destination_folder nil :archive_days 3 :archive_folder "Hold"}
+                    {:id 2 :name "temporary" :destination_folder nil}
+                    {:id 3 :name "work" :destination_folder "Work"}]
+        problem (fn [category] (app/holding-folder-problem category categories))]
+    (is (nil? (problem {:id 1 :name "parcels" :archive-days "3" :archive-folder "Hold"})))
+    (is (nil? (problem {:id 3 :name "work" :destination-folder "Work" :archive-days "3" :archive-folder "Hold"}))
+        "Several categories can share a holding folder")
+    (is (nil? (problem {:id 3 :name "work" :destination-folder "Work" :archive-days "3" :archive-folder "Work"}))
+        "A category may hold its e-mails in its own folder")
+    (is (nil? (problem {:id 3 :name "work" :destination-folder "Work" :archive-days "" :archive-folder "Categories/Temporary"}))
+        "Without archive days the folder is not used")
+    (is (= [:msg.holding-folder-is-watched "Inbox"] (problem {:id 3 :name "work" :archive-days "3" :archive-folder "Inbox"})))
+    (is (= [:msg.holding-folder-is-watched "Mail/Incoming"]
+           (app/holding-folder-problem {:name "work" :archive-days "3" :archive-folder "Mail/Incoming"} categories [nil " Mail/Incoming "]))
+        "Every folder a connection watches is refused, not only INBOX")
+    (is (= [:msg.holding-folder-invalid] (problem {:id 3 :name "work" :archive-days "3" :archive-folder "Hold%"}))
+        "An unusable name is refused instead of silently becoming Temporary")
+    (is (= [:msg.holding-folder-is-category-folder "categories/temporary" "temporary"]
+           (problem {:id 1 :name "parcels" :archive-days "3" :archive-folder "categories/temporary"}))
+        "Gmail and Exchange folder names ignore case")
+    (is (= [:msg.holding-folder-is-trash "INBOX.Papierkorb"]
+           (problem {:id 3 :name "work" :archive-days "3" :archive-folder "INBOX.Papierkorb"}))
+        "The server may empty the trash on its own")
+    (is (= [:msg.watched-folder-is-holding-folder "hold" "parcels"] (app/watched-folder-problem " hold " categories)))
+    (is (nil? (app/watched-folder-problem "" categories)) "A blank watched folder is INBOX")
+    (is (nil? (app/watched-folder-problem "Temporary" categories)) "Only categories with archive days count")
+    (is (= [:msg.holding-folder-is-category-folder "Categories.Temporary" "temporary"]
+           (problem {:id 1 :name "parcels" :archive-days "3" :archive-folder "Categories.Temporary"})))
+    (is (= [:msg.holding-folder-is-category-folder "Work" "work"]
+           (problem {:name "new" :archive-days "3" :archive-folder "Work"})))
+    (is (= [:msg.folder-is-holding-folder "Hold" "parcels"]
+           (problem {:id 3 :name "work" :destination-folder " Hold "}))
+        "A category's own folder must not be another category's holding folder")
+    (is (nil? (problem {:name "hold" :destination-folder ""}))
+        "The default folder Categories/Hold is not the holding folder Hold")))
 
 (deftest category-names-must-be-unique-ignoring-case
   (is (some? (app/category-name-problem "work" ["Work" "Invoices"])) "Work and work would share one IMAP folder")

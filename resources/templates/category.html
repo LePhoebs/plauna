@@ -15,7 +15,8 @@
     <ul class="flex flex-wrap gap-x-5 gap-y-1 text-base-content/70">
       <li>{% t category.email-count email-count %}</li>
       <li>{% if category.destination_folder %}{% t category.folder category.destination_folder %}{% else %}{% t category.folder-default category.name %}{% endif %}</li>
-      <li>{% if category.retention_days %}{% t category.retention category.retention_days %}{% else %}{% t category.keep-forever %}{% endif %}</li>
+      {% if category.archive_days %}<li>{% t category.archive category.archive_days category.archive_folder_name %}</li>{% endif %}
+      <li>{% if category.retention_days %}{% if category.archive_days %}{% t category.retention-after-archive category.retention_days %}{% else %}{% t category.retention category.retention_days %}{% endif %}{% else %}{% t category.keep-forever %}{% endif %}</li>
       {% if category.flag_hex %}<li><span style="color: {{category.flag_hex}};" aria-hidden="true">⚑</span> {% t category.flag category.flag_label %}</li>{% endif %}
     </ul>
     <div role="tablist" class="tabs tabs-border" aria-label="{% t category.tabs %}">
@@ -180,6 +181,19 @@
           </select>
           <span class="text-xs text-base-content/70">{% t category.flag-help %}</span>
         </label>
+        <div class="flex flex-col gap-1">
+          <div class="flex flex-wrap gap-3">
+            <label class="flex flex-col gap-1" for="category-archive-days">
+              <span class="font-semibold">{% t category.archive-days-label %}</span>
+              <input id="category-archive-days" class="input w-full sm:w-56" type="number" min="1" max="3650" name="archive-days" value="{% if category.archive_days %}{{category.archive_days}}{% endif %}" placeholder="{% t category.never-move %}">
+            </label>
+            <label class="flex flex-col gap-1 grow" for="category-archive-folder">
+              <span class="font-semibold">{% t category.archive-folder-label %}</span>
+              <input id="category-archive-folder" class="input w-full" name="archive-folder" value="{{category.archive_folder}}" placeholder="Temporary">
+            </label>
+          </div>
+          <span class="text-xs text-base-content/70">{% t category.archive-help %}</span>
+        </div>
         <label class="flex flex-col gap-1" for="category-retention">
           <span class="font-semibold">{% t category.retention-label %}</span>
           <input id="category-retention" class="input w-full sm:w-56" type="number" min="1" max="3650" name="retention-days" value="{% if category.retention_days %}{{category.retention_days}}{% endif %}" placeholder="{% t category.keep-forever %}">

@@ -457,6 +457,15 @@
       (is (not (str/includes? plain "action=\"/admin/categories/2/flag\"")))
       (is (str/includes? plain "fetch('/admin/categories/' + \"2\", {method: 'DELETE'})")))))
 
+(deftest category-settings-offer-a-holding-folder
+  (with-redefs [client/disconnected-connections (fn [] [])]
+    (let [html (markup/category-page {:tab "settings" :email-count 3 :flag-colors []
+                                      :category {:id 4 :name "temp" :archive_days 3 :archive_folder nil :archive_folder_name "Temporary"
+                                                 :retention_days 30}})]
+      (is (str/includes? html "name=\"archive-days\" value=\"3\""))
+      (is (str/includes? html "name=\"archive-folder\" value=\"\" placeholder=\"Temporary\""))
+      (is (str/includes? html "Temporary")))))
+
 (deftest category-suggestions-are-grouped-by-sender
   (with-redefs [client/disconnected-connections (fn [] [])]
     (let [html (markup/category-page {:category {:id 3 :name "Temporary"} :email-count 1 :method "model" :min-percent 60

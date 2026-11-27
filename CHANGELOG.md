@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### ✨ Features
+
+- A category can move its e-mails to a holding folder (by default `Temporary`) a chosen number of days
+  after they got the category ("Days until the holding folder"). Its days until the trash then count
+  from that move, and only the holding folder is cleaned up - for example 3 days in the category's
+  folder, then 30 days in `Temporary`, then the trash. Plauna creates a missing holding folder, keeps
+  unflagged e-mails of a flagged category, and leaves an e-mail alone that you moved out of the holding
+  folder. Each e-mail remembers the holding folder it was moved to, so changing the setting later does
+  not strand it; a run stopped mid-move is completed by the next one. A holding folder that is a
+  watched folder (such as `INBOX`), looks like the trash, is another category's folder (compared
+  without regard to case) or has an unusable name is refused, and so is a connection that would watch
+  a holding folder. Saving an e-mail in the holding folder on its page without changing its category
+  leaves it there and says so. A batch or folder move no longer pulls an e-mail out of the holding
+  folder or the trash that the clean-up moved while the batch ran. Folders Plauna creates are now
+  subscribed, so mail programs that list only subscribed folders show them. New columns
+  `categories.archive_days`, `categories.archive_folder`, `metadata.archived_at` and
+  `metadata.archived_folder` (migration V28 for SQLite, V27 for MariaDB).
+
 ### 🐛 Bug Fixes
 
 - Importing an mbox no longer re-categorizes e-mails Plauna has stored already: a second import of the

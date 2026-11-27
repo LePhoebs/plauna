@@ -437,7 +437,7 @@
     (db/update-email-folder "ret-other" "INBOX")
     ;; Rows saved before categorized_at existed: their retention counts from the e-mail's date.
     (next.jdbc/execute! (db/ds) ["UPDATE metadata SET categorized_at = NULL"])
-    (is (= [{:message-id "ret-old" :folder "INBOX" :connection-id "conn-ret"}] (db/expired-emails cat 500))
+    (is (= [{:message-id "ret-old" :folder "INBOX" :connection-id "conn-ret" :archived-at nil :archived-folder nil}] (db/expired-emails cat 500))
         "Only e-mails of the category, older than the cutoff and with a known folder")
     (is (= #{"ret-old" "ret-new"} (set (map :message-id (db/categorized-email-locations cat)))))
     (db/mark-email-expired! "ret-old" "Trash")
@@ -476,6 +476,67 @@
         "An old e-mail that only now got the category is not trashed for its date")
     (is (= ["ret-filed"] (map :message-id (db/expired-emails cat (+ 10 (quot (System/currentTimeMillis) 1000)))))
         "Its days count from the moment it got the category")))
+
+(deftest categories-keep-their-holding-folder
+  (db/create-category "temp-cat" nil "#112233" nil 30 {:archive-days 3 :archive-folder "Temporary"})
+  (let [{:keys [id archive_days archive_folder retention_days]} (db/category-by-name "temp-cat")]
+    (is (= [3 "Temporary" 30] [archive_days archive_folder retention_days]))
+    (db/update-category id nil "#112233" nil 30 {})
+    (is (= [nil nil] ((juxt :archive_days :archive_folder) (db/category-by-id id))))))
+
+(deftest a-holding-folder-takes-e-mails-first-and-the-trash-counts-from-there
+  (let [cat (ensure-category "archive-cat")
+        now (quot (System/currentTimeMillis) 1000)]
+    (db/save-headers [{:mime-type "text/plain" :subject "old" :message-id "arc-old" :date 100 :in-reply-to nil}
+                      {:mime-type "text/plain" :subject "new" :message-id "arc-new" :date 1000 :in-reply-to nil}])
+    (db/update-metadata-batch [{:message-id "arc-old" :language "eng" :language-confidence 0.9 :category-id cat :category-confidence 0.9 :connection-id "conn-arc"}
+                               {:message-id "arc-new" :language "eng" :language-confidence 0.9 :category-id cat :category-confidence 0.9 :connection-id "conn-arc"}])
+    (db/update-email-folder "arc-old" "Categories/Archive-cat")
+    (db/update-email-folder "arc-new" "Categories/Archive-cat")
+    (next.jdbc/execute! (db/ds) ["UPDATE metadata SET categorized_at = NULL WHERE message_id = 'arc-old'"])
+    (is (= [{:message-id "arc-old" :folder "Categories/Archive-cat" :connection-id "conn-arc" :archived-folder nil}] (db/archive-due-emails cat 500)))
+    (is (= [] (db/expired-emails cat 500 true)) "With a holding folder nothing is trashed before it went there")
+    (is (= ["arc-old"] (map :message-id (db/expired-emails cat 500 false))) "Without one the category's days count")
+    (db/mark-email-archived! "arc-old" "Temporary")
+    (is (= [] (db/archive-due-emails cat 500)) "An e-mail is moved to the holding folder once")
+    (is (= "Temporary" (db/email-folder "arc-old")))
+    (is (= [] (db/expired-emails cat 500 true)) "Its days start anew with the move")
+    (let [[expired] (db/expired-emails cat (+ now 10) true)]
+      (is (= "arc-old" (:message-id expired)))
+      (is (some? (:archived-at expired)))
+      (is (= "Temporary" (:archived-folder expired)) "The folder it was moved to is remembered"))
+    (is (= {"arc-old" "Temporary" "arc-new" nil}
+           (into {} (map (juxt :message-id :archived-folder)) (db/categorized-email-locations cat)))
+        "Flagging knows which e-mails Plauna put into a holding folder")
+    (is (db/still-expired? {:message-id "arc-old" :category-id cat :cutoff (+ now 10) :archived-only? true
+                            :connection-id "conn-arc" :folder "Temporary"}))
+    (is (not (db/still-archive-due? {:message-id "arc-old" :category-id cat :cutoff 500
+                                     :connection-id "conn-arc" :folder "Categories/Archive-cat"})))
+    (is (db/placed-by-clean-up? "arc-old"))
+    (is (not (db/placed-by-clean-up? "arc-new")))
+    (is (db/held? "arc-old"))
+    (db/mark-email-expired! "arc-old" "Trash")
+    (is (not (db/held? "arc-old")) "In the trash it is no longer held")
+    (is (db/placed-by-clean-up? "arc-old"))))
+
+(deftest a-new-category-takes-an-e-mail-out-of-the-holding-state
+  (let [cat (ensure-category "archive-from")
+        other (ensure-category "archive-to")]
+    (db/save-headers [{:mime-type "text/plain" :subject "s" :message-id "arc-move" :date 100 :in-reply-to nil}])
+    (db/update-metadata-batch [{:message-id "arc-move" :language "eng" :language-confidence 0.9 :category-id cat :category-confidence 0.9 :connection-id "conn-arc"}])
+    (db/mark-email-archived! "arc-move" "Temporary")
+    (db/create-parse-batch! {:id "batch-arc" :connection-id "conn-arc" :folder "INBOX" :batch-size 10})
+    (db/record-parse-batch-email! "batch-arc" "arc-move")
+    (is (= [] (db/parse-batch-message-ids "batch-arc")) "Moving the batch must not pull it out of the holding folder")
+    (is (= [] (db/categorized-message-ids-in-folder "conn-arc" "Temporary")))
+    (db/update-metadata-batch [{:message-id "arc-move" :language "eng" :language-confidence 0.9 :category-id cat :category-confidence 0.9}])
+    (is (some? (:archived-at (next.jdbc/execute-one! (db/ds) ["SELECT archived_at FROM metadata WHERE message_id = 'arc-move'"] db/builder-function-kebab)))
+        "Saving it again with the same category keeps the mark")
+    (db/update-metadata-category "arc-move" other 1.0)
+    (is (nil? (:archived-at (next.jdbc/execute-one! (db/ds) ["SELECT archived_at FROM metadata WHERE message_id = 'arc-move'"] db/builder-function-kebab))))
+    (db/mark-email-archived! "arc-move" "Temporary")
+    (db/category-changed! "arc-move")
+    (is (nil? (:archived-at (next.jdbc/execute-one! (db/ds) ["SELECT archived_at FROM metadata WHERE message_id = 'arc-move'"] db/builder-function-kebab))))))
 
 (deftest metadata-only-saves-write-only-the-language
   (let [cat (ensure-category "redetect-cat")]

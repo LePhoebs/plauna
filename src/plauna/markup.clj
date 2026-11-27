@@ -4,6 +4,7 @@
             [selmer.filters :refer [add-filter!]]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [plauna.application :as app]
             [plauna.client :as client]
             [plauna.core.email :as core-email]
             [plauna.core.flags :as flags]
@@ -332,7 +333,8 @@
 
 (defn- with-flag-hex [category]
   (let [flag (first (filter #(= (:flag_color category) (:id %)) (flag-colors)))]
-    (assoc category :flag_hex (:hex flag) :flag_label (:label flag))))
+    (assoc category :flag_hex (:hex flag) :flag_label (:label flag)
+           :archive_folder_name (app/archive-folder-of category))))
 
 (defn categories-page
   ([categories] (categories-page categories nil))

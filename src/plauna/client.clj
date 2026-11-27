@@ -140,10 +140,18 @@
 
 (defn folder-separator [^Store store] (.getSeparator (.getDefaultFolder store)))
 
+(defn- subscribe-quietly!
+  "Subscribe a folder Plauna created, so mail programs that list only subscribed folders (Thunderbird,
+   many webmails) show it. A server that refuses only costs the subscription."
+  [^Folder folder]
+  (try (.setSubscribed folder true)
+       (catch Exception e
+         (t/log! {:level :debug :error e} ["Could not subscribe the folder" (.getFullName folder)]))))
+
 (defn create-folder [^Store store ^String folder-name result-map]
   (let [folder ^IMAPFolder (.getFolder store folder-name)]
     (if (not (.exists folder))
-      (do (.create folder Folder/HOLDS_MESSAGES)
+      (do (when (.create folder Folder/HOLDS_MESSAGES) (subscribe-quietly! folder))
           (conj result-map {folder-name :created}))
       (conj result-map {folder-name :already-exists}))))
 
@@ -617,7 +625,9 @@
   [^IMAPFolder folder]
   (or (.exists folder)
       (do (t/log! :info ["Creating the missing IMAP folder" (.getFullName folder)])
-          (.create folder Folder/HOLDS_MESSAGES))))
+          (when (.create folder Folder/HOLDS_MESSAGES)
+            (subscribe-quietly! folder)
+            true))))
 
 (defn- move-supported? [^Store store]
   (.hasCapability ^IMAPStore store "MOVE"))
@@ -975,37 +985,43 @@
                   default-folder-of (memoize #(inbox-or-default-category-folder-name store % monitored))
                   category-folder-of (memoize #(inbox-or-category-folder-name store % monitored))]
               (mapv (fn [{:keys [message-id category]}]
-                      (try
-                        (let [[source-folder-name target-folder-name] (resolve-move-folders message-id category category default-folder-of category-folder-of)
-                              flag (flag-color-of category)]
-                          (cond
-                            ;; Already where it belongs: neither moved nor flagged. Its flag is the
-                            ;; user's business by now - they may have taken it away to keep the e-mail.
-                            (same-folder-name? source-folder-name target-folder-name)
-                            (if (record-in-place! id message-id target-folder-name) :in-place false)
+                      ;; Checked again under the lock the clean-up holds while it moves an e-mail: one it
+                      ;; moved to a holding folder or the trash after this batch was selected stays there.
+                      (db/with-email-category-lock message-id
+                        (fn []
+                          (if (db/placed-by-clean-up? message-id)
+                            :in-place
+                            (try
+                              (let [[source-folder-name target-folder-name] (resolve-move-folders message-id category category default-folder-of category-folder-of)
+                                    flag (flag-color-of category)]
+                                (cond
+                                  ;; Already where it belongs: neither moved nor flagged. Its flag is the
+                                  ;; user's business by now - they may have taken it away to keep the e-mail.
+                                  (same-folder-name? source-folder-name target-folder-name)
+                                  (if (record-in-place! id message-id target-folder-name) :in-place false)
 
-                            (contains? @missing-folders source-folder-name)
-                            :not-found
+                                  (contains? @missing-folders source-folder-name)
+                                  :not-found
 
-                            (not (target-exists? target-folder-name))
-                            false
+                                  (not (target-exists? target-folder-name))
+                                  false
 
-                            :else
-                            (move-message-between-open-folders! id (folder-named source-folder-name) (folder-named target-folder-name)
-                                                                source-folder-name target-folder-name message-id flag)))
-                        ;; The recorded source folder was deleted in the mail client meanwhile.
-                        (catch FolderNotFoundException e
-                          (when-let [^Folder missing (.getFolder e)]
-                            (vswap! missing-folders conj (.getFullName missing)))
-                          :not-found)
-                        (catch Exception e
-                          (t/log! {:level :error :error e} ["Moving" message-id "failed"])
-                          false)))
+                                  :else
+                                  (move-message-between-open-folders! id (folder-named source-folder-name) (folder-named target-folder-name)
+                                                                      source-folder-name target-folder-name message-id flag)))
+                              ;; The recorded source folder was deleted in the mail client meanwhile.
+                              (catch FolderNotFoundException e
+                                (when-let [^Folder missing (.getFolder e)]
+                                  (vswap! missing-folders conj (.getFullName missing)))
+                                :not-found)
+                              (catch Exception e
+                                (t/log! {:level :error :error e} ["Moving" message-id "failed"])
+                                false))))))
                     moves))))))))
 
 (def trash-folder-names
   "Last folder name segments (lower case) that mean the trash on servers without SPECIAL-USE."
-  #{"trash" "deleted" "deleted messages" "deleted items" "papierkorb" "gelöschte elemente" "gelöschte objekte"})
+  app/trash-folder-names)
 
 (defn trash-folder-name
   "The full name of the account's trash: the folder the server marks \\Trash (SPECIAL-USE), else
@@ -1038,13 +1054,15 @@
    is not the one Plauna files the category into (an archive or the sent folder that was only read),
    or :protected when protect? and the user has taken the flag away (of a copy: the flagged copies go,
    the unflagged one stays and the e-mail counts as protected). :skipped means the stored e-mail no
-   longer matches the candidate. category-folder-of returns the folder of a category name."
-  [folder-named category-folder-of ^String trash-name {:keys [message-id folder protect? category] :as email}]
+   longer matches the candidate. category-folder-of returns the folder of a category name. An e-mail
+   that Plauna moved to its category's holding folder carries :archive-folder: then that folder is
+   the only one it is taken from."
+  [folder-named category-folder-of ^String trash-name {:keys [message-id folder protect? category archive-folder] :as email}]
   (cond
     (same-folder-name? folder trash-name)
     (trash-if-still-expired! email #(do (db/mark-email-expired! message-id trash-name) :trashed))
 
-    (not (same-folder-name? folder (category-folder-of category)))
+    (not (same-folder-name? folder (or archive-folder (category-folder-of category))))
     :elsewhere
 
     :else
@@ -1132,6 +1150,75 @@
                       (do (t/log! :warn ["Connection" id "has no trash folder; its expired e-mails are kept."])
                           {:no-trash (count emails)})))))
 
+(defn- archive-if-still-due! [email archive!]
+  (db/with-email-category-lock (:message-id email)
+    #(if (db/still-archive-due? email) (archive!) :skipped)))
+
+(defn- in-holding-folder?
+  "Whether the holding folder exists and holds message-id."
+  [folder-named ^String archive-folder message-id]
+  (try (boolean (seq (find-by-message-id (folder-named archive-folder) message-id)))
+       (catch FolderNotFoundException _ false)))
+
+(defn- archive-one!
+  "Move the stored e-mail message-id from its category's folder to the category's holding folder
+   (:archive-folder). Returns :archived, :missing, :elsewhere, :protected, :skipped or :failed like
+   trash-one! does, and :no-holding-folder when the holding folder does not exist and cannot be
+   created. With protect?, an e-mail with any unflagged copy stays as a whole: a moved flagged copy
+   would sit in the holding folder without a record that points there, and never reach the trash."
+  [folder-named category-folder-of target-exists? {:keys [message-id folder protect? category archive-folder archived-folder] :as email}]
+  (cond
+    ;; Plauna moved it to this holding folder before, and a category change without a move took the
+    ;; mark away (A -> B -> A): it is in the holding folder already, its days start now.
+    (and (some? archived-folder) (same-folder-name? folder archived-folder) (same-folder-name? folder archive-folder))
+    (archive-if-still-due! email #(do (db/mark-email-archived! message-id archive-folder) :archived))
+
+    ;; Also an e-mail that already sits in the holding folder: Plauna did not put it there.
+    (not (same-folder-name? folder (category-folder-of category)))
+    :elsewhere
+
+    ;; The holding folder is the category's own folder: nothing to move, the retention starts now.
+    (same-folder-name? folder archive-folder)
+    (archive-if-still-due! email #(do (db/mark-email-archived! message-id archive-folder) :archived))
+
+    :else
+    (let [^IMAPFolder source (folder-named folder)
+          found (seq (find-by-message-id source message-id))]
+      (cond
+        ;; A run that was stopped between the move and recording it left the e-mail in the holding
+        ;; folder: record it now, so it still reaches the trash.
+        (nil? found) (if (in-holding-folder? folder-named archive-folder message-id)
+                       (archive-if-still-due! email #(do (db/mark-email-archived! message-id archive-folder) :archived))
+                       :missing)
+        (and protect? (not-every? flagged? found)) :protected
+        (not (target-exists? archive-folder)) :no-holding-folder
+        :else
+        (archive-if-still-due! email
+          (fn []
+            (if (move-found-messages! source (folder-named archive-folder) found)
+              (do (db/mark-email-archived! message-id archive-folder) :archived)
+              :failed)))))))
+
+(defn archive-due-emails!
+  "Move the candidates of one connection that have been in their category long enough to the category's
+   holding folder. Each candidate carries :message-id, :folder, :connection-id, :category,
+   :category-id, :cutoff, :protect? and :archive-folder. Like the trash, only the category's own folder
+   is cleaned up, and with :protect? an e-mail with an unflagged copy stays. Returns counts for
+   :archived, :missing, :elsewhere, :protected, :skipped, :failed, :no-holding-folder or :offline."
+  [^String id emails]
+  (on-connection! id emails
+                  (fn [^Store store folder-named release!]
+                    (let [category-folder-of (memoize #(when % (structured-folder-name store %)))
+                          ;; Asked once per folder and run: a server that refuses the name is reported once.
+                          target-exists? (memoize
+                                          (fn [^String folder-name]
+                                            (try (ensure-folder-exists! (.getFolder store folder-name))
+                                                 (catch Exception e
+                                                   (t/log! {:level :warn :error e} ["Connection" id "cannot create the holding folder" folder-name
+                                                                                    "- the e-mails due for it stay where they are and are not moved to the trash either."])
+                                                   false))))]
+                      (tally emails release! #(archive-one! folder-named category-folder-of target-exists? %))))))
+
 (defn email-in-folder?
   "Whether connection id holds message-id in folder-name, searched over a dedicated Store: true, false
    (not there, or the folder does not exist any more), or nil when it cannot be told."
@@ -1150,15 +1237,18 @@
 (defn apply-flags!
   "Set or clear the flags of stored e-mails of one connection ([{:message-id :folder :flag}], :flag a
    color id or :clear). An e-mail that also names its :category is only flagged in the folder Plauna
-   files that category into, like the clean-up (:elsewhere otherwise). Returns the counts {:flagged
-   :missing :elsewhere :failed :offline}."
+   files that category into, or in the holding folder Plauna moved it to (:archived-folder), like the
+   clean-up (:elsewhere otherwise). Returns the counts {:flagged :missing :elsewhere :failed :offline}."
   [^String id emails]
   (on-connection! id emails
                   (fn [store folder-named release!]
-                    (let [category-folder-of (memoize #(structured-folder-name store %))]
+                    (let [category-folder-of (memoize #(structured-folder-name store %))
+                          own-folder? (fn [{:keys [folder category archived-folder]}]
+                                        (or (same-folder-name? folder (category-folder-of category))
+                                            (and (some? archived-folder) (same-folder-name? folder archived-folder))))]
                       (tally emails release!
-                             (fn [{:keys [message-id folder flag category]}]
-                               (if (and (some? category) (not (same-folder-name? folder (category-folder-of category))))
+                             (fn [{:keys [message-id folder flag category] :as email}]
+                               (if (and (some? category) (not (own-folder? email)))
                                  :elsewhere
                                  (let [^IMAPFolder source (folder-named folder)]
                                    (if-let [found (seq (find-by-message-id source message-id))]
