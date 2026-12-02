@@ -17,7 +17,9 @@ jobs:
   image:
     runs-on: docker   # label of the runner in its runner-config.yml
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a commit, not the movable tag: this job controls the runner's Docker and the image
+      # that gets deployed. v4.4.0; the mirrors the runner may fetch from carry the same commit.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Image-Ziel vorhanden?
         run: |

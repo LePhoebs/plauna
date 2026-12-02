@@ -13,7 +13,8 @@
   (:import
    (plauna.core.email Header Body-Part Participant Email)
    (jakarta.mail Store Session Folder FolderNotFoundException BodyPart Multipart Message Part Message$RecipientType Flags Flags$Flag AuthenticationFailedException MessagingException FetchProfile FetchProfile$Item UIDFolder$FetchProfileItem)
-   (jakarta.mail.internet InternetAddress MailDateFormat MimeMessage MimePart MimeUtility)
+   (jakarta.mail.internet InternetAddress MailDateFormat MimeBodyPart MimeMessage MimePart MimeUtility)
+   (java.io InputStream IOException)
    (org.eclipse.angus.mail.imap IMAPFolder IMAPMessage)
    (jakarta.mail.event ConnectionAdapter ConnectionEvent MessageCountAdapter MessageCountEvent MessageCountListener)
    (jakarta.mail.search ComparisonTerm MessageIDTerm ReceivedDateTerm)
@@ -266,21 +267,30 @@
 
 (defn disposition [disposition] (when (some? disposition) (s/lower-case disposition)))
 
-(defn- sender-address-of
-  "The first sender address of a message from its ENVELOPE, or nil."
-  [^IMAPMessage message]
-  (let [^InternetAddress sender (or (.getSender message) (first (.getFrom message)))]
-    (when sender (.getAddress sender))))
+(defn- address-of [address]
+  (when (instance? InternetAddress address) (.getAddress ^InternetAddress address)))
 
 (defn envelope-message-id
   "The Message-ID from the ENVELOPE (in its storable form, see core-email/storable-message-id), or a
    stable synthetic one (see core-email/synthetic-message-id) when the message has no such header -
-   Plauna cannot store a message without an id."
+   Plauna cannot store a message without an id. The synthetic id uses the first From address, like the
+   mbox parser and the raw-header fallback, so one message gets the same id whichever way it is read.
+   Ids used to be made from the Sender header first: an e-mail stored under such an id keeps it."
   [^IMAPMessage message]
   (let [message-id (.getMessageID message)]
     (if (s/blank? message-id)
-      (let [sent (.getSentDate message)]
-        (core-email/synthetic-message-id (when sent (quot (.getTime sent) 1000)) (sender-address-of message) (.getSubject message)))
+      (let [sent (.getSentDate message)
+            date (when sent (quot (.getTime sent) 1000))
+            subject (.getSubject message)
+            from (address-of (first (.getFrom message)))
+            sender (address-of (.getSender message))
+            id-for #(core-email/synthetic-message-id date % subject)
+            id (id-for (or from sender))]
+        (if (and (some? from) (some? sender) (not= (s/lower-case from) (s/lower-case sender))
+                 (not (db/email-exists? id))
+                 (db/email-exists? (id-for sender)))
+          (id-for sender)
+          id))
       (core-email/storable-message-id message-id))))
 
 (defn create-header [^IMAPMessage message]
@@ -301,12 +311,26 @@
   [^MimePart part]
   (try (.getEncoding part) (catch Exception _ nil)))
 
+(defn- content-stream
+  "The content of a part with its Content-Transfer-Encoding undone. The mail library refuses a part whose
+   encoding it does not know (\"8-bit\", \"utf-8\" - sloppy mailers write such things), and with it the
+   whole message, every time it is read. Such content is in practice not encoded at all, so its raw
+   bytes are used instead, as the mbox parser does."
+  ^InputStream [^Part part]
+  (try (.getInputStream part)
+       (catch IOException e
+         (if (re-find #"(?i)unknown encoding" (str (.getMessage e)))
+           (cond (instance? MimeBodyPart part) (.getRawInputStream ^MimeBodyPart part)
+                 (instance? MimeMessage part) (.getRawInputStream ^MimeMessage part)
+                 :else (throw e))
+           (throw e)))))
+
 (defn- text-of
   "The text of a text part or single-part message. The bytes are decoded by core-email/decode-text rather
    than by getContent: the mail library reads a part without a charset as US-ASCII and replaces every
    umlaut, and fails outright on a sloppy declaration such as charset=\"\\UTF-8\"."
   ^String [^Part part]
-  (with-open [in (.getInputStream part)]
+  (with-open [in (content-stream part)]
     (core-email/decode-text (.readAllBytes in) (charset (.getContentType part)))))
 
 (defmethod create-body-part String [content ^IMAPMessage message message-id]
@@ -937,7 +961,7 @@
     (do (t/log! :warn ["The e-mail" message-id "is not stored; nothing was recorded."])
         false)))
 
-(declare apply-flags!)
+(declare apply-flags! email-in-folder?)
 
 (defn move-messages-by-id-between-category-folders
   "Return true if the message could be moved, :not-found if its source folder was searched but no
@@ -952,9 +976,19 @@
             flag (when (not= source-name target-name)
                    (flags/flag-change (category-flag-color source-name) (category-flag-color target-name)))]
         (if (same-folder-name? source-folder-name target-folder-name)
-          (do (when (some? flag)
-                (apply-flags! id [{:message-id message-id :folder target-folder-name :flag flag}]))
-              (record-in-place! id message-id target-folder-name))
+          ;; Nothing moves. An e-mail recorded on another account (offline, so this one is tried next)
+          ;; is only recorded here when this account really holds it: recorded blindly, the clean-up
+          ;; and the flags would look for it on an account without it, or act on another copy.
+          (let [recorded-account (:connection-id (db/email-location message-id))
+                here? (if (or (nil? recorded-account) (= id recorded-account))
+                        true
+                        (email-in-folder? id target-folder-name message-id))]
+            (cond
+              (true? here?) (do (when (some? flag)
+                                  (apply-flags! id [{:message-id message-id :folder target-folder-name :flag flag}]))
+                                (record-in-place! id message-id target-folder-name))
+              (false? here?) :not-found
+              :else false))
           ;; Never open move folders on the Store used by IdleManager. Closing either folder after the
           ;; move could otherwise close the monitored INBOX and create a gap in real-time delivery.
           (move-message-on-dedicated-store! (:config connection-data) source-folder-name target-folder-name message-id flag)))
@@ -997,8 +1031,17 @@
                                 (cond
                                   ;; Already where it belongs: neither moved nor flagged. Its flag is the
                                   ;; user's business by now - they may have taken it away to keep the e-mail.
+                                  ;; An e-mail recorded on another account is only recorded here when this
+                                  ;; account holds it (see move-messages-by-id-between-category-folders).
                                   (same-folder-name? source-folder-name target-folder-name)
-                                  (if (record-in-place! id message-id target-folder-name) :in-place false)
+                                  (let [recorded-account (:connection-id (db/email-location message-id))]
+                                    (cond
+                                      (and (some? recorded-account) (not= id recorded-account)
+                                           (empty? (find-by-message-id (folder-named target-folder-name) message-id)))
+                                      :not-found
+
+                                      (record-in-place! id message-id target-folder-name) :in-place
+                                      :else false))
 
                                   (contains? @missing-folders source-folder-name)
                                   :not-found
@@ -1569,7 +1612,15 @@
         id (:id config)]
     (when (oauth2? config) (refresh-access-token config))
     (with-open [^Store store (login config)]
-      (let [folders (category-folders (folder-separator store) (int/fetch-categories db) (:folder config))
+      (let [separator (folder-separator store)
+            all-folders (category-folders separator (int/fetch-categories db) (:folder config))
+            ;; A category may file its e-mails into the trash, but the clean-up moves every expired
+            ;; e-mail of the other categories there too: the trash says nothing about a category. Only a
+            ;; custom destination can be the trash (see trash-folder-name), so the folder list is only
+            ;; asked for then.
+            trash (when (some #(not (s/starts-with? % (str parent-folder-name separator))) (keys all-folders))
+                    (trash-folder-name store))
+            folders (into {} (remove (fn [[folder-name _]] (and trash (same-folder-name? folder-name trash)))) all-folders)
             summaries (mapv (fn [[folder-name category]]
                               (try (scan-category-folder! store id folder-name category context)
                                    (catch Exception e

@@ -523,6 +523,8 @@
  :msg.a-clean-up-is-already-running "A clean-up is already running."
  :msg.flagging-in-background "Flagging the e-mails of {0} in the background."
  :msg.unknown-category "Unknown category."
+ :msg.unknown-category-nothing-saved "The chosen category no longer exists. Nothing was saved."
+ :msg.invalid-language-nothing-saved "\"{0}\" is not a language code (such as de or en). Nothing was saved."
  :msg.holding-folder-is-watched "{0} is watched for new mail and cannot be a holding folder. Nothing was saved."
  :msg.holding-folder-invalid "A holding folder name must not contain * % or control characters. Nothing was saved."
  :msg.holding-folder-is-trash "{0} looks like the trash, which the server may empty on its own, so it cannot be a holding folder. Nothing was saved."

@@ -28,7 +28,7 @@
   (fetch-parse-batch-message-ids [this batch-id] "The Message-IDs saved by a folder parse run, newest first.")
   (fetch-email-location [this message-id] "Where a stored e-mail is known to live: {:folder ... :connection-id ...}, or nil.")
   (fetch-categorized-message-ids-in-folder [this connection-id folder] "The Message-IDs of stored, categorized e-mails whose recorded location is the given folder of the connection.")
-  (fetch-email-category-state [this message-id] "What is known about a stored e-mail: {:category-id :folder :connection-id}, or nil when no e-mail with this message-id is stored.")
+  (fetch-email-category-state [this message-id] "What is known about a stored e-mail: {:category-id :category-confidence :folder :connection-id}, or nil when no e-mail with this message-id is stored.")
   (update-email-category [this message-id category-id confidence] "Set the category of a stored e-mail (confidence 1.0 marks an explicit user decision).")
   (update-email-connection [this message-id connection-id] "Record the IMAP account a stored e-mail lives in.")
   (fetch-category-folder-watermark [this connection-id folder] "How far the category folder scan has read a folder: {:uid-validity :last-uid}, or nil when it was never scanned.")

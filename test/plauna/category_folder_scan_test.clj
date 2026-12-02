@@ -43,7 +43,8 @@
   (reify int/DB
     (fetch-categories [_] categories)
     (fetch-email-category-state [_ message-id]
-      (some-> (get-in @state [:emails message-id]) (select-keys [:category-id :folder :connection-id])))
+      (some-> (get-in @state [:emails message-id])
+              (as-> email (assoc (select-keys email [:category-id :folder :connection-id]) :category-confidence (:confidence email)))))
     (email-exists? [_ message-id] (contains? (:emails @state) message-id))
     (save-email [_ email]
       (let [metadata (:metadata email)]
@@ -73,7 +74,11 @@
 (deftest learning-takes-the-folder-category-as-a-user-decision
   (let [state (atom {:emails {"a" {:category-id 1 :confidence 0.6 :folder "INBOX" :connection-id "c1"}
                               "b" {:category-id 2 :confidence 0.6 :folder "Categories/Work" :connection-id "c1"}
-                              "c" {:category-id nil :confidence nil :folder nil :connection-id nil}}})
+                              "c" {:category-id nil :confidence nil :folder nil :connection-id nil}
+                              "d" {:category-id nil :confidence 1.0 :folder "Categories/Work" :connection-id "c1"}
+                              "g" {:category-id 3 :confidence 0.7 :folder "Categories/Work" :connection-id "c1"}
+                              "e" {:category-id 3 :confidence 1.0 :folder "Categories/Work" :connection-id "c1"}
+                              "f" {:category-id 3 :confidence 1.0 :folder "Categories/Work" :connection-id "c2"}}})
         context {:db (fake-db state []) :analyzer analyzer :client email-client}
         learn (fn [message-id] (app/learn-category-from-folder! context {:connection-id "c1" :folder-name "Categories/Work"
                                                                          :category {:id 2 :name "work"} :message-id message-id
@@ -83,7 +88,16 @@
     (is (= :confirmed (learn "b")))
     (is (= 0.6 (get-in @state [:emails "b" :confidence])) "Plauna's own filing is not turned into a user decision")
     (is (= :learned (learn "c")))
-    (is (= {:category-id 2 :confidence 1.0 :folder "Categories/Work" :connection-id "c1"} (get-in @state [:emails "c"])))))
+    (is (= {:category-id 2 :confidence 1.0 :folder "Categories/Work" :connection-id "c1"} (get-in @state [:emails "c"])))
+    (testing "an e-mail Plauna filed here and nobody moved since keeps a category set in Plauna afterwards"
+      (is (= :confirmed (learn "d")))
+      (is (nil? (get-in @state [:emails "d" :category-id])) "A cleared category stays cleared")
+      (is (= :confirmed (learn "e")))
+      (is (= 3 (get-in @state [:emails "e" :category-id])) "A category changed without moving stays"))
+    (is (= :learned (learn "g")) "A model's guess for an e-mail a folder parse found here gives way to the folder")
+    (is (= {:category-id 2 :confidence 1.0} (select-keys (get-in @state [:emails "g"]) [:category-id :confidence])))
+    (is (= :learned (learn "f")) "The same folder of another account is a move")
+    (is (= 2 (get-in @state [:emails "f" :category-id])))))
 
 ;; ── Against an IMAP server ──────────────────────────────────────────────────────
 
@@ -176,6 +190,23 @@
         (is (= [{:folder "Nowhere" :learned 0 :saved 0 :confirmed 0 :errors 0 :missing true}]
                (client/scan-category-folders! {:config (connection-config greenmail)} context)))
         (is (nil? (:watermarks @state))))
+      (finally (.stop greenmail)))))
+
+(deftest a-category-filed-into-the-trash-does-not-learn-from-it
+  ;; The clean-up moves the expired e-mails of every other category into the trash as well.
+  (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]
+    (try
+      (.setUser greenmail imap-user "secret")
+      (let [state (atom {:emails {}})
+            context {:db (fake-db state [{:id 2 :name "delete" :destination_folder "Trash"}
+                                         {:id 3 :name "news" :destination_folder "Newsletters"}])
+                     :analyzer analyzer :client email-client}
+            config (connection-config greenmail)]
+        (with-open [^Store store (client/login config)]
+          (append! store "Trash" (message "<t@x>" "Trashed"))
+          (append! store "Newsletters"))
+        (is (= ["Newsletters"] (map :folder (client/scan-category-folders! {:config config} context))))
+        (is (nil? (get-in @state [:watermarks ["conn-scan" "Trash"]]))))
       (finally (.stop greenmail)))))
 
 (deftest scans-are-scheduled-per-connection-and-can-be-turned-off

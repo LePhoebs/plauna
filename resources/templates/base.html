@@ -49,6 +49,9 @@
     {% block head-extra %}{% endblock %}
   </head>
   <body class="bg-base-200 text-base-content text-sm">
+    <!-- Logging out ends the session on the server too, so it is a POST: a GET could be triggered by any
+         link or image on another site. -->
+    <form id="logout-form" action="/logout" method="post" hidden></form>
     <div class="lg:grid lg:grid-cols-[13.5rem_minmax(0,1fr)] min-h-screen">
 
       <!-- Sidebar (desktop) -->
@@ -92,7 +95,7 @@
             </select>
             <noscript><button class="btn btn-xs" type="submit">OK</button></noscript>
           </form>
-          <a href="/logout" class="link link-hover text-base-content/70">{% t nav.logout %}</a>
+          <button type="submit" form="logout-form" class="link link-hover text-base-content/70 text-left">{% t nav.logout %}</button>
         </div>
       </aside>
 
@@ -125,7 +128,7 @@
           <li><a href="/admin/connections" class="{% if active-nav = :accounts %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14c2 .7 3 2.8 3 6"/></svg>{% t nav.accounts %}</a></li>
           <li><a href="/statistics" class="{% if active-nav = :statistics %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>{% t nav.statistics %}</a></li>
           <li><a href="/admin" class="{% if active-nav = :system %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1c.6.5 1.3.9 2 1.2L10 21h4l.5-2.6c.7-.3 1.4-.7 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg>{% t nav.system %}</a></li>
-            <li><a href="/logout">{% t nav.logout %}</a></li>
+            <li><button type="submit" form="logout-form">{% t nav.logout %}</button></li>
           </ul>
           <div class="px-2 pb-1"><form action="/ui-language" method="post" class="flex items-center gap-2">
             <label for="ui-language-more" class="text-xs text-base-content/60">{% t shell.language %}</label>

@@ -3,6 +3,22 @@
 
     <h2 class="card-title text-base">{% t provider.title %}</h2>
     <p class="text-xs text-base-content/70">{% t provider.help %}</p>
+    {% comment %}
+      The forms stay outside the table and its inputs join them through form="...": a <form> directly
+      inside <table>/<tbody>/<tr> is not allowed there, and a browser that meets one without its </form>
+      drops every later <form> tag on the page until the next </form> (the second provider's form, then the
+      first action form below this card).
+    {% endcomment %}
+    <div hidden>
+      <form id="new-auth-provider" action="/admin/auth-providers" method="POST">
+        <input name="redirect-url" type="hidden" value="/admin/connections/{{id}}">
+      </form>
+      {% for provider in auth-providers %}
+      <form id="provider-{{provider.id}}">
+        <input name="id" type="hidden" value="{{provider.id}}">
+      </form>
+      {% endfor %}
+    </div>
     <div class="overflow-x-auto">
     <table id="auth-providers" class="table table-xs">
       <thead class="table-header-group">
@@ -16,24 +32,19 @@
           <th>Scope</th>
           <th></th>
         </tr>
-      <thead>
+      </thead>
         <tbody>
           <tr>
-            <form id="new-auth-provider" action="/admin/auth-providers" method="POST">
-              <input name="redirect-url" type="hidden" value="/admin/connections/{{id}}">
-              <td><input class="input" name="name" value=""></td>
-              <td><input class="input" name="auth_url" value=""></td>
-              <td><input class="input" name="token_url" value=""></td>
-              <td><input class="input" name="redirect_url" value=""></td>
-              <td><input class="input" name="client_id" value=""></td>
-              <td><input class="input" name="client_secret" type="password" value="" autocomplete="new-password"></td>
-              <td><input class="input" name="scope" value=""></td>
+              <td><input class="input" name="name" form="new-auth-provider" value=""></td>
+              <td><input class="input" name="auth_url" form="new-auth-provider" value=""></td>
+              <td><input class="input" name="token_url" form="new-auth-provider" value=""></td>
+              <td><input class="input" name="redirect_url" form="new-auth-provider" value=""></td>
+              <td><input class="input" name="client_id" form="new-auth-provider" value=""></td>
+              <td><input class="input" name="client_secret" form="new-auth-provider" type="password" value="" autocomplete="new-password"></td>
+              <td><input class="input" name="scope" form="new-auth-provider" value=""></td>
               <td><button form="new-auth-provider" class="btn btn-primary btn-sm" type="submit">{% t provider.add %}</button></td>
-            </form>
           </tr>
           {% for provider in auth-providers %}
-          <form id="provider-{{provider.id}}">
-            <input class="input" name="id" type="hidden" value="{{provider.id}}">
             <tr>
               <td><input class="input" name="name" form="provider-{{provider.id}}" value="{{provider.name}}"></td>
               <td><input class="input" name="auth_url" form="provider-{{provider.id}}" value="{{provider.auth-url}}"></td>
@@ -62,8 +73,9 @@
 
                     document.getElementById('update-button-' + {{provider.id|js}}).addEventListener('click', (e) => {
                         e.stopPropagation();
-                        const form = document.getElementById('provider-' + {{provider.id|js}}); 
+                        const form = document.getElementById('provider-' + {{provider.id|js}});
                         const body = new FormData();
+                        // form.elements also holds the table's inputs that name this form in form="...".
                         for (let element of form.elements) {
                             if (element.localName != "button" && element.type != "checkbox") {
                               body.append(element.name, element.value);

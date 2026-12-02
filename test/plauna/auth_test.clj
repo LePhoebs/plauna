@@ -230,30 +230,81 @@ bzuLfe5C33mbwSNMdxoMu/9snkZOnkLj4oHIyDrEWQ7LkAVv+Lqx0RRp0EU1AOek
   "The response time does not reveal whether the login name was right")
 
 (deftest login-attempts-slow-down-after-failures
-  (auth/record-login-success!)
-  (is (zero? (auth/login-delay-millis)))
-  (auth/record-login-failure!)
-  (is (= 250 (auth/login-delay-millis)))
-  (dotimes [_ 3] (auth/record-login-failure!))
-  (is (= 4000 (auth/login-delay-millis)))
-  (dotimes [_ 5] (auth/record-login-failure!))
-  (is (= auth/max-login-delay-millis (auth/login-delay-millis)) "The brake is capped so the administrator is never locked out")
-  (auth/record-login-success!)
-  (is (zero? (auth/login-delay-millis)) "A successful login clears the brake"))
+  (auth/reset-login-throttle!)
+  (is (zero? (auth/login-delay-millis "a")))
+  (auth/record-login-failure! "a")
+  (is (= 250 (auth/login-delay-millis "a")))
+  (dotimes [_ 3] (auth/record-login-failure! "a"))
+  (is (= 4000 (auth/login-delay-millis "a")))
+  (dotimes [_ 5] (auth/record-login-failure! "a"))
+  (is (= auth/max-login-delay-millis (auth/login-delay-millis "a")) "The brake is capped")
+  (auth/record-login-success! "a")
+  (is (zero? (auth/login-delay-millis "a")) "A successful login clears the brake")
+  (auth/reset-login-throttle!))
 
 (deftest attempts-during-the-pause-are-refused-without-a-password-check
-  (auth/record-login-success!)
-  (is (zero? (auth/login-wait-remaining-millis)))
-  (dotimes [_ 4] (auth/record-login-failure!))
-  (let [remaining (auth/login-wait-remaining-millis)]
+  (auth/reset-login-throttle!)
+  (is (zero? (auth/login-wait-remaining-millis "a")))
+  (dotimes [_ 4] (auth/record-login-failure! "a"))
+  (let [remaining (auth/login-wait-remaining-millis "a")]
     (is (< 3500 remaining 4001) "Right after four failures the whole 4 s pause is still ahead"))
-  (auth/record-login-success!)
-  (is (zero? (auth/login-wait-remaining-millis))))
+  (auth/record-login-success! "a")
+  (is (zero? (auth/login-wait-remaining-millis "a")))
+  (auth/reset-login-throttle!))
 
 (deftest parallel-login-attempts-cannot-all-slip-through
-  (auth/record-login-success!)
-  (is (zero? (auth/claim-login-attempt!)) "The first attempt is checked")
-  (is (pos? (auth/claim-login-attempt!)) "One arriving at the same time waits for the first one's pause")
-  (auth/record-login-success!)
-  (is (zero? (auth/claim-login-attempt!)) "A successful login clears the claim")
-  (auth/record-login-success!))
+  (auth/reset-login-throttle!)
+  (is (zero? (auth/claim-login-attempt! "a")) "The first attempt is checked")
+  (is (pos? (auth/claim-login-attempt! "a")) "One arriving at the same time waits for the first one's pause")
+  (auth/record-login-success! "a")
+  (is (zero? (auth/claim-login-attempt! "a")) "A successful login clears the claim")
+  (auth/reset-login-throttle!))
+
+(deftest a-guessing-client-slows-down-only-itself
+  (auth/reset-login-throttle!)
+  (dotimes [_ 6] (auth/record-login-failure! "attacker"))
+  (is (pos? (auth/claim-login-attempt! "attacker")))
+  (is (zero? (auth/claim-login-attempt! "admin")) "Another client is checked at once")
+  (auth/record-login-success! "admin")
+  (auth/reset-login-throttle!))
+
+(deftest all-clients-together-are-held-to-a-ceiling
+  (auth/reset-login-throttle!)
+  (dotimes [i auth/global-free-login-failures] (is (zero? (auth/claim-login-attempt! (str "address-" i)))))
+  (let [wait (auth/claim-login-attempt! "one-more-address")]
+    (is (< 0 wait (inc auth/global-login-spacing-millis)) "Past the free failures, a fresh address waits for the shared pause"))
+  (is (zero? (auth/claim-login-attempt! "admin" true))
+      "A browser that logged in before is held to its own pause only: many addresses cannot keep it out")
+  (auth/reset-login-throttle!))
+
+(deftest only-a-signed-device-cookie-marks-a-known-browser
+  (with-redefs [settings/session-key (constantly "0123456789abcdef")]
+    (let [token (auth/device-token)
+          request (fn [value] {:cookies {auth/device-cookie-name {:value value}}})]
+      (is (auth/known-device? (request token)))
+      (is (not (auth/known-device? (request (str token "0")))))
+      (is (not (auth/known-device? (request "made-up.value"))))
+      (is (not (auth/known-device? {})))
+      (with-redefs [settings/session-key (constantly "another-key-0000")]
+        (is (not (auth/known-device? (request token))) "Signed with another installation's key")))))
+
+(deftest an-ipv6-client-is-counted-by-its-network
+  (let [client #(auth/login-client {:remote-addr %})]
+    (is (= (client "2001:db8:1:2::1") (client "2001:db8:1:2:aaaa:bbbb:cccc:dddd"))
+        "Every address of one /64 shares one pause")
+    (is (not= (client "2001:db8:1:2::1") (client "2001:db8:1:3::1")))
+    (is (= "192.0.2.7" (client "192.0.2.7")))))
+
+(deftest only-the-trusted-proxy-names-the-client
+  (let [secret (apply str (repeat 40 "s"))
+        request {:remote-addr "172.17.0.2"
+                 :headers {"x-plauna-proxy-secret" secret "x-real-ip" "203.0.113.9"
+                           "x-forwarded-for" "198.51.100.1, 203.0.113.7"}}]
+    (with-redefs-fn {#'auth/mtls-auth-config (atom {:proxy-secret secret})}
+      (fn []
+        (is (= "203.0.113.9" (auth/login-client request)))
+        (is (= "172.17.0.2" (auth/login-client (update request :headers dissoc "x-real-ip")))
+            "X-Forwarded-For is not trusted: a proxy passes on what the client sent unless it sets the header itself")
+        (is (= "172.17.0.2" (auth/login-client (assoc-in request [:headers "x-plauna-proxy-secret"] "wrong"))))))
+    (with-redefs-fn {#'auth/mtls-auth-config (atom nil)}
+      (fn [] (is (= "172.17.0.2" (auth/login-client request)) "Without the proxy secret no header is trusted")))))

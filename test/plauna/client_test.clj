@@ -198,6 +198,7 @@
                   db/email-folder (fn [_] nil)
                   db/update-email-folder (fn [message-id folder] (reset! recorded [message-id folder]) [{:next.jdbc/update-count 1}])
                   db/update-email-connection (fn [_ _] nil)
+                  db/email-location (fn [_] nil)
                   client/inbox-or-default-category-folder-name (fn [_ _ _] "INBOX")
                   client/inbox-or-category-folder-name (fn [_ _ _] "INBOX")]
       (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "n/a" "keep" {})))
@@ -211,6 +212,7 @@
                 db/email-folder (fn [_] nil)
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
                 db/update-email-connection (fn [_ _] nil)
+                db/email-location (fn [_] nil)
                 client/inbox-or-default-category-folder-name (fn [_ _ _] "Archive/Projects")
                 client/inbox-or-category-folder-name (fn [_ _ _] "Archive/Projects")]
     (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {}))))
@@ -226,6 +228,7 @@
                 db/email-folder (fn [_] nil)
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
                 db/update-email-connection (fn [_ _] nil)
+                db/email-location (fn [_] nil)
                 ;; default resolver (correct for legacy emails) and the custom-destination resolver
                 ;; return DIFFERENT values; the target resolves to the same value as the default resolver.
                 client/inbox-or-default-category-folder-name (fn [_ _ _] "Categories/Work")
@@ -239,6 +242,7 @@
                 db/email-folder (fn [_] "Recorded/Folder")
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
                 db/update-email-connection (fn [_ _] nil)
+                db/email-location (fn [_] nil)
                 ;; category-derived resolution would give a *different* source ("Derived/Work").
                 client/inbox-or-category-folder-name (fn [_ folder-name _] (if (= folder-name "projects") "Recorded/Folder" "Derived/Work"))]
     (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {}))))
@@ -506,7 +510,8 @@
     (with-redefs [client/same-message-id? (constantly true)
                   client/set-category-flag! (fn [folder _ color] (swap! flagged conj [(if (identical? folder target) :target :source) color]))
                   db/update-email-folder (fn [& _] [{:next.jdbc/update-count 1}])
-                  db/update-email-connection (fn [& _] nil)]
+                  db/update-email-connection (fn [& _] nil)
+                  db/email-location (fn [_] nil)]
       (with-redefs [client/move-found-messages! (fn [& _] false)]
         (is (false? (move! "c1" source target "INBOX" "Work" "<m@x>" :clear)))
         (is (= [] @flagged) "A failed move keeps the old flag, matching the unchanged category"))
@@ -522,7 +527,8 @@
                   client/category-flag-color (fn [category] ({"parcels" "orange"} category))
                   client/apply-flags! (fn [_ emails] (swap! applied conj emails) {})
                   db/update-email-folder (fn [& _] [{:next.jdbc/update-count 1}])
-                  db/update-email-connection (fn [& _] nil)]
+                  db/update-email-connection (fn [& _] nil)
+                  db/email-location (fn [_] nil)]
       (is (true? (client/move-messages-by-id-between-category-folders "c1" "<m@x>" "parcels" "parcels" {})))
       (is (= [] @applied) "The user may have unflagged it to keep it")
       (is (true? (client/move-messages-by-id-between-category-folders "c1" "<m@x>" nil "parcels" {})))
@@ -583,6 +589,7 @@
                 client/inbox-or-default-category-folder-name (fn [_ _ _] "INBOX")
                 client/inbox-or-category-folder-name (fn [_ _ _] "INBOX")
                 client/category-flag-color (constantly nil)
+                db/email-location (fn [_] nil)
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 0}])
                 db/update-email-connection (fn [& _] (throw (ex-info "must not be recorded" {})))]
     (is (false? (client/move-messages-by-id-between-category-folders "c1" "<gone@x>" "a" "b" {})))))
@@ -599,3 +606,58 @@
          (#'client/tally [{:message-id "a" :folder "INBOX"} {:message-id "b" :folder "INBOX"}]
                          (fn [_] (throw (ex-info "close failed" {})))
                          (constantly :trashed)))))
+
+(deftest a-text-part-with-an-unknown-transfer-encoding-is-still-read
+  ;; The mail library refuses "8-bit" or "utf-8" as Content-Transfer-Encoding, which used to leave the
+  ;; whole message unreadable for good. Its raw bytes are the text.
+  (let [session (Session/getInstance (Properties.))
+        message (fn [^String raw] (MimeMessage. session (ByteArrayInputStream. (.getBytes raw "UTF-8"))))
+        single (message (str "From: a@example.com\r\nSubject: x\r\nMIME-Version: 1.0\r\n"
+                             "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8-bit\r\n\r\nHällo\r\n"))
+        multi (message (str "From: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=XX\r\n\r\n"
+                            "--XX\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: utf-8\r\n\r\nGrüße\r\n--XX--\r\n"))
+        known (message (str "From: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                            "Content-Transfer-Encoding: base64\r\n\r\nSMOkbGxv\r\n"))]
+    (is (= "Hällo" (clojure.string/trim (#'client/text-of single))))
+    (is (= "Grüße" (clojure.string/trim (#'client/text-of (.getBodyPart ^jakarta.mail.Multipart (.getContent multi) 0)))))
+    (is (= "Hällo" (#'client/text-of known)) "A known encoding is still decoded")))
+
+(deftest an-e-mail-of-another-account-is-only-recorded-in-place-where-it-is
+  ;; Its own account is offline, so move-email-to-category tries this one: recording it here blindly
+  ;; would send the clean-up and the flags to an account without it.
+  (let [recorded (atom [])
+        holds? (atom false)]
+    (with-redefs [client/connected? (fn [_] true)
+                  client/connection-data-from-id (fn [_] {:store nil :config {:id "b" :folder "INBOX"}})
+                  client/resolve-move-folders (fn [& _] ["INBOX" "INBOX"])
+                  client/category-flag-color (constantly nil)
+                  db/email-location (fn [_] {:folder "INBOX" :connection-id "a"})
+                  client/email-in-folder? (fn [id folder message-id] (is (= ["b" "INBOX" "<m@x>"] [id folder message-id])) @holds?)
+                  db/update-email-folder (fn [& args] (swap! recorded conj args) [{:next.jdbc/update-count 1}])
+                  db/update-email-connection (fn [& args] (swap! recorded conj args))]
+      (is (= :not-found (client/move-messages-by-id-between-category-folders "b" "<m@x>" "work" "keep" {})))
+      (is (empty? @recorded))
+      (reset! holds? true)
+      (is (true? (client/move-messages-by-id-between-category-folders "b" "<m@x>" "work" "keep" {})))
+      (is (= [["<m@x>" "INBOX"] ["<m@x>" "b"]] @recorded)))))
+
+(deftest a-message-without-message-id-gets-the-same-id-over-imap-as-from-an-mbox
+  ;; The mbox parser takes the first From address; the Sender header (lists, "on behalf of") used to
+  ;; win over IMAP, and the same message was stored twice.
+  (let [message (fn []
+                  (let [m (Mockito/mock IMAPMessage)]
+                    (.thenReturn (Mockito/when (.getMessageID m)) nil)
+                    (.thenReturn (Mockito/when (.getSentDate m)) (java.util.Date. 1700000000000))
+                    (.thenReturn (Mockito/when (.getSubject m)) "Agenda")
+                    (.thenReturn (Mockito/when (.getFrom m)) (into-array jakarta.mail.Address [(jakarta.mail.internet.InternetAddress. "author@example.com")]))
+                    (.thenReturn (Mockito/when (.getSender m)) (jakarta.mail.internet.InternetAddress. "list@example.com"))
+                    m))
+        by-from (core-email/synthetic-message-id 1700000000 "author@example.com" "Agenda")
+        by-sender (core-email/synthetic-message-id 1700000000 "list@example.com" "Agenda")
+        stored (atom #{})]
+    (with-redefs [db/email-exists? (fn [id] (contains? @stored id))]
+      (is (= by-from (client/envelope-message-id (message))))
+      (reset! stored #{by-sender})
+      (is (= by-sender (client/envelope-message-id (message))) "An e-mail stored under the old id keeps it")
+      (reset! stored #{by-sender by-from})
+      (is (= by-from (client/envelope-message-id (message)))))))

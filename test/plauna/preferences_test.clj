@@ -43,3 +43,21 @@
   (swap! sut/cache (fn [_] (c/ttl-cache-factory {} :ttl 1)))
   (return-fn-for-preferences "0")
   (t/is (= 0 (sut/category-folder-scan-interval)) "0 is a value, not a missing setting"))
+
+(t/deftest settings-json-is-readable-by-its-owner-only
+  ;; It holds the session-cookie key and the mTLS proxy secret.
+  (let [dir (java.nio.file.Files/createTempDirectory "plauna-settings" (make-array java.nio.file.attribute.FileAttribute 0))
+        path (str dir "/settings.json")
+        permissions #(java.nio.file.attribute.PosixFilePermissions/toString
+                      (java.nio.file.Files/getPosixFilePermissions (.toPath (java.io.File. ^String path)) (make-array java.nio.file.LinkOption 0)))]
+    (with-redefs-fn {#'plauna.settings/settings-path (constantly path)}
+      (fn []
+        (spit path "{}")
+        (java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. path)) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-r--r--"))
+        (plauna.settings/restrict-permissions!)
+        (t/is (= "rw-------" (permissions)) "An older file is restricted at startup")
+        (java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. path)) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-r--r--"))
+        (plauna.settings/save-settings! {:session-key "k"})
+        (t/is (= "rw-------" (permissions)))
+        (t/is (= {:session-key "k"} (cheshire.core/parse-string (slurp path) true)))
+        (t/is (= ["settings.json"] (vec (.list (.toFile dir)))) "No temporary file is left behind")))))

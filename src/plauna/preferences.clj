@@ -86,6 +86,33 @@
                         (cond (number? value) (long value)
                               :else (try (Long/parseLong (str value)) (catch Exception _ 0)))))))
 
+(defn- revoked-session-map
+  "The sessions a logout ended before their time, as {session-id expiry-millis}."
+  [value]
+  (if (map? value)
+    (into {} (keep (fn [[k v]] (when (number? v) [(name k) (long v)]))) value)
+    {}))
+
+(defn session-revoked?
+  "True when the session with this id was ended by a logout. The cookie store keeps sessions in the
+   browser only, so a copied cookie would otherwise stay valid after the logout until it expires."
+  [session-id]
+  (and (some? session-id)
+       (contains? (w/lookup-or-miss cache :revoked-sessions (fn [key] (revoked-session-map (@fetch-fn key))))
+                  (str session-id))))
+
+(defn revoke-session!
+  "Remember that the session ended (until expiry-millis, after which it would be refused anyway) and
+   forget every entry that has expired, so the list only holds sessions still young enough to matter."
+  [session-id expiry-millis]
+  (let [now (System/currentTimeMillis)]
+    (settings/swap-settings!
+     (fn [settings]
+       (assoc settings :revoked-sessions
+              (into {} (filter (fn [[_ expiry]] (> (long expiry) now)))
+                    (assoc (revoked-session-map (:revoked-sessions settings)) (str session-id) (long expiry-millis))))))
+    (w/evict cache :revoked-sessions)))
+
 (defn bump-session-generation!
   "End every session: increase the generation in one locked read-change-write (see
    settings/swap-settings!), so two credential changes at once cannot write the same new value."

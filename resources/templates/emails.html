@@ -26,21 +26,21 @@
 
 <form action="/emails" method="get" id="page-form" class="flex flex-col gap-3 mb-3">
   <input type="hidden" name="page" value="1" /> <!-- whenever the filter is used, we want to go back to page 1 -->
-  <input type="hidden" name="batch" value="{{page.batch}}" /> <!-- keeps a "review this parse batch" view while other filters change -->
+  <input type="hidden" name="batch" value="{{page.batch}}" autocomplete="off" /> <!-- keeps a "review this parse batch" view while other filters change -->
   <!-- An active suggestion filter (set on a category's page) survives changes of the other filters. -->
-  <input type="hidden" name="suggest-category" id="suggest-category-input" value="{{page.suggest-category}}" />
+  <input type="hidden" name="suggest-category" id="suggest-category-input" value="{{page.suggest-category}}" autocomplete="off" />
   <input type="hidden" name="suggest-by" value="{{page.suggest-by}}" />
   <input type="hidden" name="suggest-min" value="{{page.suggest-min}}" />
-  <input type="hidden" name="filter" id="metadata-filter-input" value="{{page.filter}}" />
-  <input type="hidden" name="date-from" id="date-from-input" value="{{page.date-from}}" />
-  <input type="hidden" name="date-to" id="date-to-input" value="{{page.date-to}}" />
+  <input type="hidden" name="filter" id="metadata-filter-input" value="{{page.filter}}" autocomplete="off" />
+  <input type="hidden" name="date-from" id="date-from-input" value="{{page.date-from}}" autocomplete="off" />
+  <input type="hidden" name="date-to" id="date-to-input" value="{{page.date-to}}" autocomplete="off" />
   {% include "emails-column-filter-fields.html" %}
 
   <div class="flex flex-wrap items-center gap-2">
     <h1 class="text-xl font-bold mr-1">{% t nav.emails %}</h1>
     <label class="input input-sm flex-1 min-w-48 max-w-md" title="{% t list.search-help %}">
       <svg class="size-4 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
-      <input type="search" name="search-text" id="body-search-input" value="{{page.search-text}}" placeholder="{% t list.search %}" aria-label="{% t list.search %}" />
+      <input type="search" name="search-text" id="body-search-input" value="{{page.search-text}}" autocomplete="off" placeholder="{% t list.search %}" aria-label="{% t list.search %}" />
     </label>
     <div class="flex items-center">
       <input type="text" id="date-range-input" class="input input-sm w-44" placeholder="{% t list.all-dates %}" aria-label="{% t list.date-range %}" autocomplete="off" readonly />

@@ -32,10 +32,10 @@
 
 (deftest yearly-statistics-query-does-not-use-a-reserved-alias
   (doseq [[mariadb? expected-bucket]
-          [[true "YEAR(FROM_UNIXTIME(date))"]
-           [false "STRFTIME('%Y', DATETIME(date, 'unixepoch'))"]]]
+          [[true "YEAR(TIMESTAMPADD(second, date + 3600, '1970-01-01'))"]
+           [false "STRFTIME('%Y', date + 3600, 'unixepoch')"]]]
     (with-redefs [db/mariadb? (constantly mariadb?)]
-      (let [sql (first (honey/format (db/email-statistics-query :yearly) {:inline true}))]
+      (let [sql (first (honey/format (db/email-statistics-query (ZoneId/of "Europe/Berlin"))))]
         (is (str/includes? sql (str expected-bucket " AS time_bucket")))
         (is (str/includes? sql (str "GROUP BY " expected-bucket)))
         (is (not (re-find #"(?i)\bAS\s+interval\b" sql))))))
@@ -169,7 +169,7 @@
 
 (deftest wrap-authentication-allows-authenticated
   (let [handler (server/wrap-authentication ok-handler)
-        response (handler {:uri "/emails" :session {:authenticated true}})]
+        response (handler {:uri "/emails" :session {:authenticated true :authenticated-at (System/currentTimeMillis)}})]
     (is (= 200 (:status response)))
     (is (= "secret" (:body response))))
   "A logged-in session can reach protected paths")
@@ -221,9 +221,10 @@
   "Saving through the admin endpoint uses PRG and activates the settings immediately")
 
 (deftest password-login-requires-the-configured-login-name
-  (auth/record-login-success!)
+  (auth/reset-login-throttle!)
   (with-redefs [auth/verify-web-credentials? #(and (= "alice" %1) (= "admin-password" %2))
-                auth/web-login-name (constantly "alice")]
+                auth/web-login-name (constantly "alice")
+                plauna.settings/session-key (constantly "0123456789abcdef")]
     (let [valid-response ((server/make-routes {})
                           {:request-method :post
                            :uri "/login"
@@ -236,6 +237,11 @@
                              :session {}})]
       (is (= 302 (:status valid-response)))
       (is (true? (get-in valid-response [:session :authenticated])))
+      (is (auth/known-device? {:cookies {auth/device-cookie-name {:value (get-in valid-response [:cookies auth/device-cookie-name :value])}}})
+          "A successful login marks the browser as known to the login brake")
+      (is (= {:path "/" :http-only true :same-site :lax :max-age auth/device-cookie-max-age-seconds}
+             (dissoc (get-in valid-response [:cookies auth/device-cookie-name]) :value)))
+      (is (nil? (:cookies invalid-response)))
       (is (= 200 (:status invalid-response)))
       (is (str/includes? (:body invalid-response) "Invalid login name or password."))))
   "A correct password cannot authenticate under a different login name")
@@ -304,6 +310,7 @@
     (with-redefs [db/email-exists? (constantly true)
                   server/enriched-email-by-message-id (fn [_] {:header {:message-id "missing-1"}})
                   db/get-categories (fn [] [{:id 7 :name "Correct"}])
+                  db/category-by-id (fn [id] (when (= 7 id) {:id 7 :name "Correct"}))
                   app/move-email-to-category (fn [_ _ _] {:result :not-found})
                   db/update-metadata-category (fn [& args] (swap! updates conj args))]
       (let [response (server/recategorize-email-response {} {:message-id "missing-1" :category "7"})]
@@ -314,6 +321,7 @@
 (deftest recategorize-email-force-updates-only-plauna-metadata
   (let [updates (atom [])]
     (with-redefs [db/email-exists? (constantly true)
+                  db/category-by-id (fn [id] (when (= 7 id) {:id 7 :name "Correct"}))
                   app/move-email-to-category (fn [& _] (throw (ex-info "IMAP must not be called" {})))
                   db/update-metadata-category (fn [& args] (swap! updates conj args))]
       (let [response (server/recategorize-email-response {} {:message-id "missing-1" :category "7" :force "true"})]
@@ -325,6 +333,7 @@
     (with-redefs [db/email-exists? (constantly true)
                   server/enriched-email-by-message-id (fn [_] {:header {:message-id "error-1"}})
                   db/get-categories (fn [] [{:id 7 :name "Correct"}])
+                  db/category-by-id (fn [id] (when (= 7 id) {:id 7 :name "Correct"}))
                   app/move-email-to-category (fn [_ _ _] {:result :error})
                   db/update-metadata-category (fn [& args] (swap! updates conj args))]
       (let [response (server/recategorize-email-response {} {:message-id "error-1" :category "7"})]
@@ -747,6 +756,37 @@
           "A session from before generations existed counts as generation 0")))
   "A leaked cookie is worthless after the password changes or a month has passed")
 
+(deftest a-logout-ends-the-session-for-every-copy-of-its-cookie
+  (let [settings (atom {})
+        fetch-before @preferences/fetch-fn]
+    (with-redefs [preferences/session-generation (fn [] 0)
+                  plauna.settings/swap-settings! (fn [f] (swap! settings f))]
+      (reset! preferences/fetch-fn (fn [k] (get @settings (keyword (name k)))))
+      (try
+        (clojure.core.cache.wrapped/evict preferences/cache :revoked-sessions)
+        (let [handler (server/wrap-authentication ok-handler)
+              session (server/authenticate-session {})
+              routes (server/make-routes {})]
+          (is (string? (:session-id session)))
+          (is (= 200 (:status (handler {:uri "/emails" :session session}))))
+          (is (= 302 (:status (handler {:uri "/emails" :session (dissoc session :authenticated-at)})))
+              "A session without its login time would never end")
+          (is (= 302 (:status (routes {:request-method :get :uri "/logout" :session session})))
+              "A GET changes nothing")
+          (is (= 200 (:status (handler {:uri "/emails" :session session}))))
+          (let [response (routes {:request-method :post :uri "/logout" :session session})]
+            (is (= 303 (:status response)))
+            (is (contains? response :session))
+            (is (nil? (:session response))))
+          (is (= 302 (:status (handler {:uri "/emails" :session session})))
+              "A copy of the cookie taken before the logout is refused")
+          (is (= 200 (:status (handler {:uri "/emails" :session (server/authenticate-session {})})))
+              "A new login works")
+          (is (= #{(:session-id session)} (set (keys (:revoked-sessions @settings))))))
+        (finally
+          (reset! preferences/fetch-fn fetch-before)
+          (clojure.core.cache.wrapped/evict preferences/cache :revoked-sessions))))))
+
 (deftest pending-toasts-are-taken-atomically
   (server/empty-global-messages)
   (server/add-to-messages {:type :info :content "one"})
@@ -795,7 +835,7 @@
   "Connection controls never answer ordinary mistakes with an error page")
 
 (deftest login-attempts-during-the-brake-are-refused-with-429
-  (auth/record-login-success!)
+  (auth/reset-login-throttle!)
   (with-redefs [auth/verify-web-credentials? (fn [_ _] false)]
     (let [routes (server/make-routes {})
           attempt (fn [] (routes {:request-method :post :uri "/login" :params {:login-name "x" :password "y"} :session {}}))]
@@ -804,7 +844,7 @@
         (is (= 429 (:status second-response)) "A guess arriving inside the pause is refused outright")
         (is (some? (get-in second-response [:headers "Retry-After"])))
         (is (str/includes? (:body second-response) "Too many failed login attempts")))))
-  (auth/record-login-success!)
+  (auth/reset-login-throttle!)
   "The brake refuses fast retries instead of parking a request thread")
 
 (deftest rescan-control-requires-the-number-of-days
@@ -1023,6 +1063,15 @@
            (get-in (handler {:headers {"x-forwarded-proto" "https"}}) [:headers "Set-Cookie"])))
     (is (= ["ring-session=abc;Path=/;HttpOnly"]
            (get-in (handler {:headers {}}) [:headers "Set-Cookie"])) "Plain HTTP in the LAN keeps working")))
+
+(deftest no-other-page-may-frame-plauna
+  (let [handler (server/wrap-frame-protection (fn [_] {:status 200 :headers {"Content-Type" "text/html"}}))
+        headers (:headers (handler {:request-method :get :uri "/admin"}))]
+    (is (= "DENY" (get headers "X-Frame-Options")))
+    (is (= "frame-ancestors 'none'" (get headers "Content-Security-Policy")))
+    (is (= "text/html" (get headers "Content-Type"))))
+  (is (nil? ((server/wrap-frame-protection (constantly nil)) {:uri "/nothing"}))
+      "An unmatched route stays unmatched"))
 
 (deftest the-referer-redirect-takes-only-the-path
   (is (= "/emails?page=2" (server/same-origin-referer {:headers {"referer" "https://plauna.example:8443/emails?page=2" "host" "plauna:8080"}}))
@@ -1365,6 +1414,7 @@
                   db/held? (fn [_] @placed?)
                   server/enriched-email-by-message-id (fn [_] {})
                   db/get-categories (constantly [{:id 4 :name "temp"} {:id 5 :name "work"}])
+                  db/category-by-id {4 {:id 4 :name "temp"} 5 {:id 5 :name "work"}}
                   app/move-email-to-category (fn [& _] (swap! moved inc) {:result :ok})
                   server/save-metadata-form (fn [& _] (swap! saved inc))]
       (let [routes (server/make-routes {})
@@ -1378,6 +1428,46 @@
         (reset! placed? false)
         (save "4")
         (is (= [2 3] [@moved @saved]) "An e-mail the clean-up never held (or trashed: it is restored) moves as before")))))
+
+(deftest a-deleted-category-is-refused-before-anything-moves
+  (let [moved (atom 0)
+        saved (atom 0)]
+    (with-redefs [db/email-exists? (constantly true)
+                  db/category-by-id (constantly nil)
+                  db/email-category-state (fn [_] {:category-id 4})
+                  db/held? (constantly false)
+                  server/enriched-email-by-message-id (fn [_] {})
+                  app/move-email-to-category (fn [& _] (swap! moved inc) {:result :ok})
+                  db/update-metadata-category (fn [& _] (swap! saved inc))
+                  server/save-metadata-form (fn [& _] (swap! saved inc))]
+      (doseq [force [nil "true"]]
+        (let [response (server/recategorize-email-response {} {:message-id "<m@x>" :category "9" :force force})]
+          (is (= 409 (:status response)))
+          (is (= "unknown-category" (:body response)))))
+      (let [routes (server/make-routes {})]
+        (routes {:request-method :post :uri "/metadata" :headers {}
+                 :params {:message-id "<m@x>" :category "9" :language "de" :move "on"}})
+        (is (= :msg.unknown-category-nothing-saved (:key (last (server/take-messages!))))))
+      (is (= [0 0] [@moved @saved]) "Nothing was moved or saved"))))
+
+(deftest the-e-mail-page-saves-only-a-real-language-code
+  (let [saved (atom [])]
+    (with-redefs [db/category-by-id {4 {:id 4 :name "work"}}
+                  server/save-metadata-form (fn [params & _] (swap! saved conj params))]
+      (let [routes (server/make-routes {})
+            save (fn [language] (routes {:request-method :post :uri "/metadata" :headers {}
+                                         :params {:message-id "<m@x>" :category "4" :language language}}))]
+        (save "Deutsch (CH)")
+        (is (empty? @saved))
+        (is (= [:msg.invalid-language-nothing-saved ["Deutsch (CH)"]] ((juxt :key :args) (last (server/take-messages!)))))
+        (save "../de")
+        (is (empty? @saved) "Nothing that could leave the data directory as part of a model file name")
+        (save "de ")
+        (save "")
+        (save "n/a")
+        (is (= 3 (count @saved)) "A code with blanks around it, no language and n/a are saved")))
+    (is (= "de" (:language (server/params->update-request {:language " de " :category ""})))
+        "The saved language is trimmed")))
 
 (deftest a-connection-must-not-watch-a-holding-folder
   (let [added (atom false)

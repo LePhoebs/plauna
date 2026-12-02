@@ -25,6 +25,16 @@
     const entries = [...boxes.values()];
     if (!reset && entries.every(box => box.checked === box.defaultChecked)) return;
 
+    // "Deselect all, then check the wanted values" on a checklist that does not hold every value always
+    // means "only these": an exclude list - the shorter form, or the mode of an applied filter - would
+    // also show every value that was never loaded.
+    if (state.truncated && state.clearedAll) {
+      const picked = entries.filter(box => box.checked).map(box => box.value);
+      if (picked.length === 0) writeSelection(parameter, '-none', ['true']);
+      else writeSelection(parameter, '', picked);
+      return;
+    }
+
     const fields = reset ? [] : selectionFields(parameter);
     const none = fields.some(input => input.name === parameter + '-none');
     const included = fields.filter(input => input.name === parameter);
@@ -49,10 +59,9 @@
     const checked = entries.filter(box => box.checked).map(box => box.value);
     const unchecked = entries.filter(box => !box.checked).map(box => box.value);
     if (unchecked.length === 0) writeSelection(parameter, '', []);
-    // A truncated checklist does not hold every value. Unless the user deselected all of them first
-    // and then picked values, only the unchecked values are excluded: an include list would also
-    // hide every value that was never loaded.
-    else if (state.truncated && !state.clearedAll) writeSelection(parameter, '-exclude', unchecked);
+    // A truncated checklist does not hold every value: only the unchecked values are excluded, as an
+    // include list would also hide every value that was never loaded ("deselect all" is handled above).
+    else if (state.truncated) writeSelection(parameter, '-exclude', unchecked);
     else if (checked.length === 0) writeSelection(parameter, '-none', ['true']);
     else if (checked.length <= unchecked.length) writeSelection(parameter, '', checked);
     else writeSelection(parameter, '-exclude', unchecked);
@@ -212,6 +221,13 @@
 
   form.addEventListener('submit', () => {
     for (const state of checklists.values()) saveChecklist(state);
+  });
+
+  // Back to this page from the back/forward cache restores it as it was left: with the hidden filter
+  // fields a view button or the checklists rewrote just before leaving, while the chips still show the
+  // old filters - the next search would apply the hidden ones. Load the page afresh instead.
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) window.location.reload();
   });
 
   function showFilters(on) {

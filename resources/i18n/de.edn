@@ -523,6 +523,8 @@
  :msg.a-clean-up-is-already-running "Ein Aufräumen läuft bereits."
  :msg.flagging-in-background "Die E-Mails von {0} werden im Hintergrund markiert."
  :msg.unknown-category "Unbekannte Kategorie."
+ :msg.unknown-category-nothing-saved "Die gewählte Kategorie gibt es nicht mehr. Nichts wurde gespeichert."
+ :msg.invalid-language-nothing-saved "„{0}“ ist kein Sprachcode (etwa de oder en). Nichts wurde gespeichert."
  :msg.holding-folder-is-watched "{0} wird auf neue Mails beobachtet und kann kein Zwischenordner sein. Nichts wurde gespeichert."
  :msg.holding-folder-invalid "Der Name eines Zwischenordners darf weder * noch % noch Steuerzeichen enthalten. Nichts wurde gespeichert."
  :msg.holding-folder-is-trash "{0} sieht nach dem Papierkorb aus, den der Server selbst leeren kann, und kann deshalb kein Zwischenordner sein. Nichts wurde gespeichert."

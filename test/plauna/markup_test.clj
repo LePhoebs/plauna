@@ -4,7 +4,8 @@
             [plauna.client :as client]
             [plauna.i18n :as i18n]
             [plauna.markup :as markup]
-            [plauna.preferences :as preferences]))
+            [plauna.preferences :as preferences])
+  (:import (org.jsoup Jsoup)))
 
 (deftest timestamps-are-rendered-in-the-configured-time-zone
   (with-redefs [preferences/zone-id (fn [] (java.time.ZoneId/of "Europe/Berlin"))]
@@ -77,6 +78,22 @@
       (is (not (str/includes? html "cdn.jsdelivr.net")))
       (is (not (str/includes? html "/js/vendor/vega.min.js")))))
   "Admin pages contain blank password fields and do not load chart code")
+
+(deftest every-form-of-the-connection-page-survives-html-parsing
+  ;; A <form> placed directly inside a table and never closed makes the browser drop every later <form>
+  ;; tag until the next </form>: the second provider could not be saved and the first action form below
+  ;; the provider card (retry, move) submitted the provider's form instead. Jsoup parses like a browser.
+  (with-redefs [client/disconnected-connections (fn [] [])]
+    (let [connection {:id "connection-1" :host "imap.example.com" :user "me@example.com" :folder ""
+                      :monitored-folder "INBOX" :connected true
+                      :auth-providers [{:id 1 :name "First"} {:id 2 :name "Second"}]}
+          html (markup/connection connection ["INBOX" "Spam"] [{:id 1 :name "Work"}])
+          written (count (re-seq #"<form[\s>]" html))
+          parsed (Jsoup/parse ^String html)]
+      (is (pos? written))
+      (is (= written (count (.select parsed "form"))) "No <form> tag is dropped by the parser")
+      (doseq [id ["new-auth-provider" "provider-1" "provider-2"]]
+        (is (some? (.getElementById parsed id)) (str id " exists"))))))
 
 (deftest connection-page-offers-the-one-click-rescan-of-recent-emails
   (with-redefs [client/disconnected-connections (fn [] [])]

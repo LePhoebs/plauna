@@ -272,7 +272,25 @@
   (db/delete-training-tokens! "tok-1")
   (is (= {"tok-2" "subject:c"} (db/fetch-training-tokens-for ["tok-1" "tok-2"] 1)))
   (db/delete-email-by-message-id "tok-2")
-  (is (= {} (db/fetch-training-tokens-for ["tok-2"] 1)) "Deleting the e-mail removes its cached tokens"))
+  (is (= {} (db/fetch-training-tokens-for ["tok-2"] 1)) "Deleting the e-mail removes its cached tokens")
+  (db/save-training-tokens! {"tok-1" "subject:again" "tok-2" "subject:deleted meanwhile"} 2)
+  (is (= {"tok-1" "subject:again"} (db/fetch-training-tokens-for ["tok-1" "tok-2"] 2))
+      "Tokens of an e-mail deleted while its page was computed are left out instead of failing the run"))
+
+(deftest a-category-change-and-its-clean-up-marks-are-saved-together
+  (let [a (ensure-category "atomic-a")
+        b (ensure-category "atomic-b")]
+    (db/save-headers [{:mime-type "text/plain" :subject "atomic" :message-id "atomic-1" :date 100 :in-reply-to nil}])
+    (db/update-metadata-batch [{:message-id "atomic-1" :language "eng" :language-confidence 0.9 :category-id a :category-confidence 0.9 :connection-id "conn-at"}])
+    (db/update-email-folder "atomic-1" "Categories/Atomic-a")
+    (db/mark-email-archived! "atomic-1" "Temporary")
+    (with-redefs-fn {#'db/category-changed-on (fn [& _] (throw (ex-info "connection lost" {})))}
+      (fn [] (is (thrown? Exception (db/save-metadata! "atomic-1" b 1.0 "eng" 1.0 true)))))
+    (is (= a (:category-id (db/email-category-state "atomic-1"))) "Nothing was saved when the second write failed")
+    (is (db/held? "atomic-1"))
+    (db/save-metadata! "atomic-1" b 1.0 "eng" 1.0 true)
+    (is (= b (:category-id (db/email-category-state "atomic-1"))))
+    (is (not (db/held? "atomic-1")) "The holding folder mark of the old category is gone with it")))
 
 (deftest parse-failures-without-uid-are-deduplicated-by-message-number
   (db/record-parse-failure! {:connection-id "conn-nu" :folder "INBOX" :uid nil :message-number 42 :message-id nil :subject nil :error "store gone"})
@@ -396,8 +414,8 @@
                       {:mime-type "text/plain" :subject "t" :message-id "state-2" :date 1 :in-reply-to nil}])
     (db/update-metadata-batch [{:message-id "state-1" :language "eng" :language-confidence 0.9 :category-id cat :category-confidence 0.7 :connection-id "conn-state"}])
     (db/update-email-folder "state-1" "Categories/State-cat")
-    (is (= {:category-id cat :folder "Categories/State-cat" :connection-id "conn-state"} (db/email-category-state "state-1")))
-    (is (= {:category-id nil :folder nil :connection-id nil} (db/email-category-state "state-2"))
+    (is (= {:category-id cat :category-confidence 0.7 :folder "Categories/State-cat" :connection-id "conn-state"} (db/email-category-state "state-1")))
+    (is (= {:category-id nil :category-confidence nil :folder nil :connection-id nil} (db/email-category-state "state-2"))
         "A stored e-mail without metadata is still reported as stored")
     (is (nil? (db/email-category-state "no-such-state")))))
 
@@ -508,10 +526,28 @@
     (is (= {"arc-old" "Temporary" "arc-new" nil}
            (into {} (map (juxt :message-id :archived-folder)) (db/categorized-email-locations cat)))
         "Flagging knows which e-mails Plauna put into a holding folder")
+    (db/update-category cat nil nil nil 1 {:archive-days 3 :archive-folder "Temporary"})
+    (next.jdbc/execute! (db/ds) ["UPDATE metadata SET archived_at = ? WHERE message_id = 'arc-old'" (- now (* 2 86400))])
     (is (db/still-expired? {:message-id "arc-old" :category-id cat :cutoff (+ now 10) :archived-only? true
                             :connection-id "conn-arc" :folder "Temporary"}))
+    (db/update-category cat nil nil nil 30 {:archive-days 3 :archive-folder "Temporary"})
+    (is (not (db/still-expired? {:message-id "arc-old" :category-id cat :cutoff (+ now 10) :archived-only? true
+                                 :connection-id "conn-arc" :folder "Temporary"}))
+        "Days lengthened while the run goes on: the e-mail is no longer due")
+    (db/update-category cat nil nil nil nil {:archive-days 3 :archive-folder "Temporary"})
+    (is (not (db/still-expired? {:message-id "arc-old" :category-id cat :cutoff (+ now 10) :archived-only? true
+                                 :connection-id "conn-arc" :folder "Temporary"}))
+        "Retention switched off meanwhile")
     (is (not (db/still-archive-due? {:message-id "arc-old" :category-id cat :cutoff 500
                                      :connection-id "conn-arc" :folder "Categories/Archive-cat"})))
+    (next.jdbc/execute! (db/ds) ["UPDATE metadata SET categorized_at = ? WHERE message_id = 'arc-new'" (- now (* 10 86400))])
+    (db/update-category cat nil nil nil 30 {:archive-days 3 :archive-folder "Temporary"})
+    (is (db/still-archive-due? {:message-id "arc-new" :category-id cat :cutoff now
+                                :connection-id "conn-arc" :folder "Categories/Archive-cat"}))
+    (db/update-category cat nil nil nil 30 {:archive-days 30 :archive-folder "Temporary"})
+    (is (not (db/still-archive-due? {:message-id "arc-new" :category-id cat :cutoff now
+                                     :connection-id "conn-arc" :folder "Categories/Archive-cat"}))
+        "Archive days lengthened while the run goes on")
     (is (db/placed-by-clean-up? "arc-old"))
     (is (not (db/placed-by-clean-up? "arc-new")))
     (is (db/held? "arc-old"))
@@ -718,3 +754,42 @@
            (->> (app/fetch-emails {:db (db/->SqliteDB) :db-type :sqlite :time-zone "UTC"}
                                   {:filter "all" :search-text "zebrafinch" :page 1 :size 100})
                 :data (map #(-> % :header :message-id)) set)))))
+
+(deftest an-e-mail-of-new-years-night-counts-in-the-year-of-plaunas-time-zone
+  ;; 2024-12-31 23:30 UTC is 2025-01-01 00:30 in Berlin.
+  (db/save-headers [{:mime-type "text/plain" :subject "happy new year" :message-id "new-year-1" :date 1735687800 :in-reply-to nil}])
+  (let [count-in (fn [zone year] (or (some #(when (= (str year) (str (:time-bucket %))) (:count %))
+                                            (db/yearly-email-stats (java.time.ZoneId/of zone)))
+                                      0))]
+    (is (= (inc (count-in "UTC" 2025)) (count-in "Europe/Berlin" 2025)))
+    (is (= (dec (count-in "UTC" 2024)) (count-in "Europe/Berlin" 2024)))))
+
+(deftest sqlite-schema-changes-run-without-foreign-keys
+  ;; A table rebuild drops the old table; with foreign keys on, that deletes (or cascades into) every
+  ;; row that points at it.
+  (let [urls (atom [])
+        get-datasource next.jdbc/get-datasource
+        this-thread (Thread/currentThread)]
+    ;; Only this thread's calls: background work of other tests may open the database meanwhile.
+    (with-redefs [next.jdbc/get-datasource (fn [spec]
+                                             (when (identical? this-thread (Thread/currentThread))
+                                               (swap! urls conj (:jdbcUrl spec)))
+                                             (get-datasource spec))]
+      (db/flyway))
+    (is (seq @urls))
+    (is (not-any? #(clojure.string/includes? % "foreign_keys") @urls)))
+  (is (clojure.string/includes? (db/sqlite-url) "foreign_keys=true") "Everything else runs with them"))
+
+(deftest caching-tokens-waits-for-another-write-instead-of-failing
+  ;; A transaction that reads before it writes fails at once on SQLite when another connection holds
+  ;; the write lock; one that starts with a write waits for it like any write.
+  (db/save-headers [{:mime-type "text/plain" :subject "busy" :message-id "busy-1" :date 0 :in-reply-to nil}])
+  (with-open [^java.sql.Connection other (next.jdbc/get-connection (db/ds))]
+    (.setAutoCommit other false)
+    (next.jdbc/execute! other ["UPDATE headers SET subject = 'busy, locked' WHERE message_id = 'busy-1'"])
+    (let [saving (future (db/save-training-tokens! {"busy-1" "subject:busy"} 7))]
+      (Thread/sleep 300)
+      (is (not (realized? saving)) "Still waiting for the other write")
+      (.commit other)
+      (deref saving 10000 :timed-out)
+      (is (= {"busy-1" "subject:busy"} (db/fetch-training-tokens-for ["busy-1"] 7))))))

@@ -112,11 +112,11 @@
   (or (some-> value str st/trim parse-double) 1.0))
 
 (defn params->update-request [params]
-  (let [language (:language params)
+  (let [language (some-> (:language params) str st/trim)
         category-id (:category params)
         language-exists (and (some? language) (seq language))
         category-exists (and (some? category-id) (seq category-id))]
-    {:language   (when language-exists (:language params))
+    {:language   (when language-exists language)
      :category-id (when category-exists (Integer/parseInt (:category params)))
      :category-confidence  (when category-exists (parse-confidence (:category-confidence params)))
      :language-confidence (when language-exists (parse-confidence (:language-confidence params)))}))
@@ -158,9 +158,8 @@
                            (db/with-email-category-lock message-id
                              (fn []
                                (let [old-category-id (:category-id (db/email-category-state message-id))]
-                                 (db/update-metadata message-id category-id category-confidence language language-confidence)
-                                 (when (not= old-category-id category-id)
-                                   (db/category-changed! message-id))
+                                 (db/save-metadata! message-id category-id category-confidence language language-confidence
+                                                    (not= old-category-id category-id))
                                  {:message-id message-id :old-category-id old-category-id :new-category-id category-id})))))
                        transformed)]
      (when sync-flags? (sync-flags! changes)))))
@@ -227,26 +226,36 @@
   "A login is good for this long; afterwards the browser has to log in again even with a valid cookie."
   (* 30 24 60 60 1000))
 
+(defn- random-session-id []
+  (let [bytes (byte-array 16)]
+    (.nextBytes (java.security.SecureRandom.) bytes)
+    (apply str (map #(format "%02x" (bit-and 0xff (long %))) bytes))))
+
 (defn authenticate-session
   "The session of a browser that just proved who it is: marked authenticated for the current credential
-   generation (see p/session-generation) and stamped with the login time."
+   generation (see p/session-generation), stamped with the login time and given an id a logout can
+   revoke (see p/revoke-session!)."
   [session]
   (assoc session
          :authenticated true
          :auth-generation (p/session-generation)
-         :authenticated-at (System/currentTimeMillis)))
+         :authenticated-at (System/currentTimeMillis)
+         :session-id (random-session-id)))
 
 (defn authenticated-session?
-  "True for a session that logged in with the CURRENT credentials and not too long ago. A password or
-   login-name change bumps the generation and thereby ends every session created before it - the cookie
-   store is stateless, so nothing else could revoke a leaked cookie. Sessions from before the generation
-   existed carry neither field and stay valid until the credentials change."
+  "True for a session that logged in with the CURRENT credentials, not too long ago, and was not logged
+   out. A password or login-name change bumps the generation and thereby ends every session created
+   before it. Sessions from before the generation existed count as generation 0. A session without its
+   login time would never end and is refused. A logout revokes the session's id (the cookie store keeps
+   sessions in the browser only, so a copied cookie would otherwise outlive the logout); sessions from
+   before the id existed cannot be revoked that way, but expire with their login time."
   [session]
   (boolean
    (and (:authenticated session)
         (= (long (or (:auth-generation session) 0)) (long (p/session-generation)))
         (let [at (:authenticated-at session)]
-          (or (nil? at) (< (- (System/currentTimeMillis) (long at)) session-max-age-millis))))))
+          (and (number? at) (< (- (System/currentTimeMillis) (long at)) session-max-age-millis)))
+        (not (p/session-revoked? (:session-id session))))))
 
 (def ^:private auth-provider-columns
   "The columns of auth_providers an administrator may set. Form field names must never double as SQL
@@ -396,7 +405,14 @@
         cached (db/fetch-training-tokens-for (mapv message-id emails) analysis/training-tokens-version)
         missing (remove #(contains? cached (message-id %)) emails)
         computed (when (seq missing)
-                   (into {} (pmap (fn [email] [(message-id email) (analysis/training-tokens-text email)])
+                   (into {} (pmap (fn [email]
+                                    ;; One e-mail whose content cannot be analysed must not fail the
+                                    ;; whole training or scoring run: it counts as one without features.
+                                    [(message-id email)
+                                     (try (analysis/training-tokens-text email)
+                                          (catch Exception e
+                                            (t/log! {:level :warn :error e} ["Could not analyse the content of" (message-id email)])
+                                            ""))])
                                   (attach-bodies missing))))]
     (when (seq computed)
       (db/save-training-tokens! computed analysis/training-tokens-version)
@@ -1394,10 +1410,11 @@
   "Check the administrator's current password for a credential change under the same brake as the
    login (see auth/claim-login-attempt!): a stolen session cookie must not allow unlimited guessing.
    Returns :ok, :wrong or {:wait seconds}."
-  [password]
-  (let [wait (long (auth/claim-login-attempt!))]
+  [request password]
+  (let [client (auth/login-client request)
+        wait (long (auth/claim-login-attempt! client (auth/known-device? request)))]
     (cond (pos? wait) {:wait (max 1 (long (Math/ceil (/ wait 1000.0))))}
-          (auth/verify-web-password? password) (do (auth/record-login-success!) :ok)
+          (auth/verify-web-password? password) (do (auth/record-login-success! client) :ok)
           :else :wrong)))
 
 (defn- password-check-alert
@@ -1854,12 +1871,18 @@
   (let [message-id (:message-id params)
         category (:category params)
         force? (contains? #{true "true"} (:force params))
-        new-category-id (when (seq category) (Integer/parseInt category))]
+        new-category-id (when (seq category) (Integer/parseInt category))
+        new-category (delay (when new-category-id (db/category-by-id new-category-id)))]
     (cond
       ;; Deleted from Plauna while the list was open: there is nothing to update (and writing metadata
       ;; for it would violate its foreign key). 410, not 404 - 404 asks about a missing IMAP message.
       (not (db/email-exists? message-id))
       {:status 410 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "email-not-stored"}
+
+      ;; The category was deleted in another tab while this page was open. Checked before any IMAP move:
+      ;; the move would head for a folder named after no category, and the save would fail afterwards.
+      (and (some? new-category-id) (nil? @new-category))
+      {:status 409 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "unknown-category"}
 
       ;; Clearing the category never needs an IMAP move, but Plauna's flag goes with the category.
       (nil? new-category-id)
@@ -1875,8 +1898,7 @@
 
       :else
       (let [email-before (enriched-email-by-message-id message-id)
-            new-category-name (get (first (filter #(= (:id %) new-category-id) (db/get-categories))) :name "")
-            process (app/move-email-to-category email-before new-category-name context)]
+            process (app/move-email-to-category email-before (:name @new-category) context)]
         (case (:result process)
           :ok (do (db/update-metadata-category message-id new-category-id 1.0)
                   {:status 204})
@@ -2058,7 +2080,9 @@
          ;; the pause is over is refused without checking anything - no PBKDF2 work for the guesser, and
          ;; no request thread parked in a sleep. Claiming is atomic, so parallel attempts cannot all
          ;; slip through the moment a pause ends.
-         (let [wait (long (auth/claim-login-attempt!))]
+         (let [client (auth/login-client request)
+               known-device? (auth/known-device? request)
+               wait (long (auth/claim-login-attempt! client known-device?))]
            (cond
              (pos? wait)
              (let [seconds (max 1 (long (Math/ceil (/ wait 1000.0))))]
@@ -2067,9 +2091,13 @@
                 :body (markup/login-page {:error (i18n/t :login.too-many [seconds])})})
 
              (auth/verify-web-credentials? login-name password)
-             (do (auth/record-login-success!)
-                 (-> (redirect "/")
-                     (assoc :session (authenticate-session (:session request)))))
+             (do (auth/record-login-success! client)
+                 (cond-> (-> (redirect "/")
+                             (assoc :session (authenticate-session (:session request))))
+                   ;; Exempts this browser from the login brake's shared ceiling (see auth/known-device?).
+                   (not known-device?)
+                   (assoc :cookies {auth/device-cookie-name {:value (auth/device-token) :path "/" :http-only true
+                                                             :same-site :lax :max-age auth/device-cookie-max-age-seconds}})))
 
              :else
              (do (t/log! :warn "Rejected a web login attempt: wrong login name or password.")
@@ -2086,8 +2114,16 @@
          {:status 303 :headers {"Location" target}}
          (redirect-to-referer request))))
 
+   (comp/POST "/logout" {session :session}
+     ;; The cookie store keeps the session in the browser only: dropping the browser's copy alone would
+     ;; leave a copied cookie valid for the rest of its time.
+     (when-let [id (:session-id session)]
+       (p/revoke-session! id (+ (long (or (:authenticated-at session) (System/currentTimeMillis))) session-max-age-millis)))
+     (-> (redirect "/login" 303) (assoc :session nil)))
+
+   ;; Old links and bookmarks: logging out changes state, so only the POST above does it.
    (comp/GET "/logout" {}
-     (-> (redirect "/login") (assoc :session nil)))
+     (redirect "/"))
 
    (comp/GET "/admin/threads" {}
      ;; A full thread dump for diagnosing freezes. Also written to the log. Returned as plain text so
@@ -2154,7 +2190,7 @@
 
    (comp/POST "/admin/login-name" request
      (let [{:keys [current-password login-name]} (:params request)
-           check (current-password-check current-password)]
+           check (current-password-check request current-password)]
        (if-not (= :ok check)
          (redirect-request request (password-check-alert check))
          (try
@@ -2169,7 +2205,7 @@
 
    (comp/POST "/admin/password" request
      (let [{:keys [current-password new-password confirm-password]} (:params request)
-           check (current-password-check current-password)]
+           check (current-password-check request current-password)]
        (cond
          (not= :ok check)
          (redirect-request request (password-check-alert check))
@@ -2200,7 +2236,7 @@
    (comp/POST "/admin/mtls" request
      ;; The password is checked first, under the login brake; a correct password followed by another
      ;; mistake in the form (a short secret, a malformed fingerprint) must not count as a wrong guess.
-     (let [check (current-password-check (get-in request [:params :current-password]))]
+     (let [check (current-password-check request (get-in request [:params :current-password]))]
        (if-not (= :ok check)
          (redirect-request request (password-check-alert check))
          (try
@@ -2418,7 +2454,7 @@
 
    (comp/GET "/statistics" {}
      (success-html-with-body
-      (markup/statistics-overall (db/yearly-email-stats)
+      (markup/statistics-overall (db/yearly-email-stats (p/zone-id))
                                  (mime-type-statistics)
                                  (language-statistics)
                                  (category-statistics))))
@@ -2451,7 +2487,20 @@
    (comp/POST "/metadata" request
      ;; The n/a category is submitted as a blank string; only enter the move branch for a real
      ;; category, otherwise just save (clearing the category never moves the email).
-     (if (and (some? (:move (:params request))) (seq (:category (:params request)))
+     (cond
+       ;; Checked before anything moves or is saved: a category deleted in another tab would send the
+       ;; e-mail toward a folder named after no category, and a language that cannot be a language
+       ;; code ("Deutsch (CH)", "de/x") would break the model files once it is switched on. Blanks
+       ;; around a code are trimmed (see params->update-request).
+       (when-let [category (some-> (:category (:params request)) str st/trim not-empty)]
+         (nil? (some-> (parse-long category) db/category-by-id)))
+       (add-to-messages (message :error :msg.unknown-category-nothing-saved))
+
+       (when-let [language (some-> (:language (:params request)) str st/trim not-empty)]
+         (and (not= "n/a" language) (not (files/valid-language-code? language))))
+       (add-to-messages (message :error :msg.invalid-language-nothing-saved (st/trim (str (:language (:params request))))))
+
+       (and (some? (:move (:params request))) (seq (:category (:params request)))
               ;; Saving an e-mail the clean-up moved to a holding folder without changing its category
               ;; (only its language, say) must not pull it back into the category folder, where the
               ;; clean-up would never find it again. (One in the trash is restored as before.)
@@ -2462,7 +2511,7 @@
        (let [message-id (:message-id (:params request))
              email-before-update (enriched-email-by-message-id message-id)
              new-category-id (Integer/parseInt (:category (:params request)))
-             new-category-name (get (first (filter #(= (:id %) new-category-id) (db/get-categories))) :name "")
+             new-category-name (:name (db/category-by-id new-category-id))
              process (app/move-email-to-category email-before-update new-category-name context)]
          (case (:result process)
            :error (add-to-messages (:message process))
@@ -2472,6 +2521,8 @@
                                         :content "The e-mail was not found on the mail server, so nothing was changed. To change only Plauna's category, save again without \"Move email after update\"."})
            ;; The move already gave the e-mail the flag of its new category.
            (save-metadata-form (:params request) false)))
+
+       :else
        (save-metadata-form (:params request)))
      (redirect-to-referer request))
 
@@ -2949,6 +3000,18 @@
                         (if (string? cookies) [cookies] cookies)))
         response))))
 
+(defn wrap-frame-protection
+  "Forbid every other page to show Plauna in a frame. A framed Plauna page would carry the login (the
+   SameSite=Lax cookie inside a same-site frame, a client certificate in any frame) and its clicks are
+   same-origin requests, so a decoy page could make the user press Disconnect, start the REPL or delete
+   a category without knowing (clickjacking). Plauna never frames its own pages."
+  [handler]
+  (fn [request]
+    (when-let [response (handler request)]
+      (-> response
+          (assoc-in [:headers "X-Frame-Options"] "DENY")
+          (assoc-in [:headers "Content-Security-Policy"] "frame-ancestors 'none'")))))
+
 (defn wrap-language
   "Bind the interface language of the request (see plauna.i18n): the setting, or the browser's
    Accept-Language for \"auto\". Pages are rendered inside the handler, so they all see it."
@@ -2981,7 +3044,8 @@
                                        ;; cross-site POSTs (CSRF) while still allowing the OAuth provider's
                                        ;; top-level redirect back to /oauth2/callback to carry the session.
                                        :cookie-attrs {:http-only true :same-site :lax}})
-                        wrap-secure-session-cookie))
+                        wrap-secure-session-cookie
+                        wrap-frame-protection))
 
 (defn get-random-port []
   (with-open [socket (ServerSocket. 0)]

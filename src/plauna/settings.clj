@@ -1,8 +1,10 @@
 (ns plauna.settings
   (:require [cheshire.core :as json]
             [clojure.java.io :as io]
-            [plauna.files :as files])
-  (:import [java.nio.file AtomicMoveNotSupportedException Files StandardCopyOption]
+            [plauna.files :as files]
+            [taoensso.telemere :as t])
+  (:import [java.nio.file AtomicMoveNotSupportedException Files LinkOption StandardCopyOption]
+           [java.nio.file.attribute FileAttribute PosixFilePermissions]
            [java.time ZoneId]))
 
 (def ^:private settings-lock (Object.))
@@ -38,22 +40,39 @@
         (merge defaults parsed))
       defaults)))
 
-(defn save-settings! [m]
+(defn save-settings!
+  "Write settings.json atomically. It holds the session-cookie key and the mTLS proxy secret, so it is
+   readable by its owner only: the temporary file is created that way (a POSIX temp file is), and the
+   move carries that over to settings.json."
+  [m]
   (locking settings-lock
     (let [path (settings-path)
-          tmp  (str path ".tmp")
-          source (.toPath (io/file tmp))
-          target (.toPath (io/file path))]
+          target (.toAbsolutePath (.toPath (io/file path)))]
       (io/make-parents path)
-      (spit tmp (json/generate-string m {:pretty true}))
-      (try
-        (Files/move source target
-                    (into-array StandardCopyOption
-                                [StandardCopyOption/REPLACE_EXISTING
-                                 StandardCopyOption/ATOMIC_MOVE]))
-        (catch AtomicMoveNotSupportedException _
-          (Files/move source target
-                      (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING])))))))
+      (let [source (Files/createTempFile (.getParent target) ".settings-" ".tmp" (make-array FileAttribute 0))]
+        (try
+          (spit (.toFile source) (json/generate-string m {:pretty true}))
+          (try
+            (Files/move source target
+                        (into-array StandardCopyOption
+                                    [StandardCopyOption/REPLACE_EXISTING
+                                     StandardCopyOption/ATOMIC_MOVE]))
+            (catch AtomicMoveNotSupportedException _
+              (Files/move source target
+                          (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING]))))
+          (finally (Files/deleteIfExists source)))))))
+
+(defn restrict-permissions!
+  "Make an existing settings.json readable by its owner only (written by an older version with the
+   default permissions). Best effort: nothing on a file system without POSIX permissions, and only a
+   warning when the file belongs to another user or is read-only - Plauna must start anyway."
+  []
+  (let [file (.toPath (io/file (settings-path)))]
+    (when (Files/exists file (make-array LinkOption 0))
+      (try (Files/setPosixFilePermissions file (PosixFilePermissions/fromString "rw-------"))
+           (catch UnsupportedOperationException _ nil)
+           (catch Exception e
+             (t/log! :warn ["Could not make" (str file) "readable by its owner only:" (.getMessage e)]))))))
 
 (defn fetch-setting [k]
   (get (load-settings) (keyword (name k))))

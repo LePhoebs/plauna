@@ -128,6 +128,11 @@
     (and name-ok? password-ok?)))
 
 ;; ── Login throttling ────────────────────────────────────────────────────────────
+;; Two brakes. Each client has its own growing pause, so one guessing script slows down only itself.
+;; All clients together are held to a ceiling, so a guesser with many addresses still gets few attempts.
+;; The ceiling does not apply to a browser that logged in successfully before (its signed device
+;; cookie, see known-device?): however many addresses take the shared slots, the administrator's own
+;; browsers are only held to their own pause.
 
 (def login-failure-window-millis
   "Failures older than this no longer slow down login attempts."
@@ -135,57 +140,160 @@
 
 (def max-login-delay-millis 5000)
 
-(defonce ^:private login-failures (atom {:count 0 :last-failure 0}))
+(def global-free-login-failures
+  "Failures (of all clients together, in the window) before the shared ceiling applies."
+  20)
+
+(def global-login-spacing-millis
+  "Once the ceiling applies: the pause between two checked attempts of all clients together (as many
+   as one guessing client gets)."
+  max-login-delay-millis)
+
+(defonce ^:private login-throttle (atom {:clients {} :global {:count 0 :last-failure 0}}))
+
+(defn- recent? [last-failure now]
+  (< (- (long now) (long last-failure)) login-failure-window-millis))
 
 (defn- failure-after
   "The throttle state after one more failure at now."
-  [{:keys [count last-failure]} now]
-  (let [recent? (< (- (long now) (long last-failure)) login-failure-window-millis)]
-    {:count (if recent? (inc (long count)) 1) :last-failure now}))
+  [{:keys [count last-failure] :or {count 0 last-failure 0}} now]
+  {:count (if (recent? last-failure now) (inc (long count)) 1) :last-failure now})
 
-(defn- delay-millis [{:keys [count last-failure]} now]
-  (if (or (zero? (long count))
-          (>= (- (long now) (long last-failure)) login-failure-window-millis))
+(defn- delay-millis [{:keys [count last-failure] :or {count 0 last-failure 0}} now]
+  (if (or (zero? (long count)) (not (recent? last-failure now)))
     0
     (min max-login-delay-millis (* 250 (long count) (long count)))))
 
-(defn- wait-remaining-millis [{:keys [last-failure] :as state} now]
+(defn- wait-remaining-millis [{:keys [last-failure] :or {last-failure 0} :as state} now]
   (let [delay (delay-millis state now)]
     (if (zero? (long delay))
       0
       (max 0 (- (+ (long last-failure) (long delay)) (long now))))))
 
-(defn record-login-failure! []
-  (swap! login-failures failure-after (System/currentTimeMillis)))
+(defn- global-wait-remaining-millis [{:keys [count last-failure]} now]
+  (if (and (recent? last-failure now) (>= (long count) global-free-login-failures))
+    (max 0 (- (+ (long last-failure) global-login-spacing-millis) (long now)))
+    0))
 
-(defn record-login-success! []
-  (reset! login-failures {:count 0 :last-failure 0}))
+(defn- without-old-clients
+  "Drop the clients whose last failure left the window; only clients that passed the ceiling get an
+   entry, so the map stays small even under attack."
+  [clients now]
+  (if (< (count clients) 256)
+    clients
+    (into {} (filter (fn [[_ {:keys [last-failure]}]] (recent? last-failure now))) clients)))
+
+(defn- client-key
+  "An address as the brake counts it: an IPv6 address by its /64 network, which one machine usually has
+   to itself - a guesser would otherwise get a fresh pause with every address of it."
+  [^String address]
+  (if (and address (str/includes? address ":"))
+    (try (let [bytes (.getAddress (java.net.InetAddress/getByName address))]
+           (if (= 16 (alength bytes))
+             (str (apply str (map #(format "%02x" (bit-and 0xff (long %))) (take 8 bytes))) "::/64")
+             address))
+         (catch Exception _ address))
+    address))
+
+(defn login-client
+  "Who a login attempt comes from, for the brake: the address the trusted proxy names in X-Real-IP
+   when the request carries the proxy secret of the mTLS setup, else the address of the connection. A
+   header the client could set itself is never trusted: a made-up address per attempt would escape its
+   own pause. Only X-Real-IP, which the proxy must set (overwriting what a client sent): a proxy passes
+   on headers it does not set itself."
+  [request]
+  (let [headers (:headers request)
+        secret (:proxy-secret @mtls-auth-config)
+        via-proxy? (and (not (str/blank? secret))
+                        (constant-time-string= secret (get headers "x-plauna-proxy-secret")))
+        forwarded (when via-proxy? (some-> (get headers "x-real-ip") str/trim not-empty))]
+    (client-key (or forwarded (:remote-addr request) "unknown"))))
+
+(def device-cookie-name "plauna-device")
+
+(def device-cookie-max-age-seconds (* 400 24 60 60))
+
+(defn- device-mac ^String [^String nonce]
+  (let [mac (javax.crypto.Mac/getInstance "HmacSHA256")]
+    (.init mac (javax.crypto.spec.SecretKeySpec. (.getBytes ^String (settings/session-key) "UTF-8") "HmacSHA256"))
+    (.formatHex (HexFormat/of) (.doFinal mac (.getBytes (str "known-device:" nonce) "UTF-8")))))
+
+(defn device-token
+  "The value of the device cookie a browser gets with a successful login: a random nonce signed with
+   the session key, so it cannot be made up."
+  []
+  (let [bytes (byte-array 16)]
+    (.nextBytes (java.security.SecureRandom.) bytes)
+    (let [nonce (.formatHex (HexFormat/of) bytes)]
+      (str nonce "." (device-mac nonce)))))
+
+(defn known-device?
+  "True when the request carries a device cookie Plauna signed: the browser logged in successfully
+   before. It exempts the browser from the shared ceiling of the login brake, nothing else."
+  [request]
+  (let [[nonce mac] (some-> (get-in request [:cookies device-cookie-name :value]) str (str/split #"\." 2))]
+    (boolean (and (not (str/blank? nonce)) (not (str/blank? mac))
+                  (constant-time-string= (device-mac nonce) mac)))))
+
+(defn record-login-failure!
+  "Count a failure of client (used by tests; claim-login-attempt! counts real attempts)."
+  [client]
+  (let [now (System/currentTimeMillis)]
+    (swap! login-throttle #(-> %
+                               (update-in [:clients client] failure-after now)
+                               (update :global failure-after now)))))
+
+(defn record-login-success!
+  "A correct password: clear the client's pause and take its claimed attempt back out of the shared
+   count. The shared count is not cleared - other clients may still be guessing."
+  [client]
+  (swap! login-throttle (fn [state]
+                          (-> state
+                              (update :clients dissoc client)
+                              (update-in [:global :count] #(max 0 (dec (long %))))))))
+
+(defn reset-login-throttle!
+  "Forget every failure (tests)."
+  []
+  (reset! login-throttle {:clients {} :global {:count 0 :last-failure 0}}))
 
 (defn login-delay-millis
-  "The pause the recent failures impose on the next login attempt: nothing after a clean history, then
-   growing with each failure in the window (250 ms, 1 s, 2.25 s ... capped at 5 s). This is a global
-   brake, not a lockout: the administrator can always log in, just not quickly after a burst of wrong
-   guesses, and a guessing script is held to a few attempts per minute."
-  []
-  (delay-millis @login-failures (System/currentTimeMillis)))
+  "The pause the client's recent failures impose on its next login attempt: nothing after a clean
+   history, then growing with each failure in the window (250 ms, 1 s, 2.25 s ... capped at 5 s). This is
+   a brake, not a lockout: a guessing script is held to a few attempts per minute."
+  [client]
+  (delay-millis (get-in @login-throttle [:clients client]) (System/currentTimeMillis)))
+
+(defn- wait-for [client known-device? {:keys [clients global]} now]
+  (max (long (wait-remaining-millis (get clients client) now))
+       (if known-device? 0 (long (global-wait-remaining-millis global now)))))
 
 (defn login-wait-remaining-millis
-  "How much of the pause after the last failure is still ahead of us: an attempt arriving earlier is
-   refused outright (no password check, no thread parked in a sleep), one arriving later is checked."
-  []
-  (wait-remaining-millis @login-failures (System/currentTimeMillis)))
+  "How much of the client's pause (or of the shared ceiling's) is still ahead: an attempt arriving
+   earlier is refused outright (no password check, no thread parked in a sleep), one arriving later is
+   checked."
+  ([client] (login-wait-remaining-millis client false))
+  ([client known-device?]
+   (wait-for client known-device? @login-throttle (System/currentTimeMillis))))
 
 (defn claim-login-attempt!
-  "Atomically decide whether a login attempt may be checked now. Returns 0 when it may - the attempt is
-   then already counted as a failure, so attempts arriving in parallel see its pause and are refused;
-   record-login-success! clears it again - or the milliseconds still to wait."
-  []
+  "Atomically decide whether a login attempt of client may be checked now. Returns 0 when it may - the
+   attempt is then already counted as a failure, so attempts arriving in parallel see its pause and are
+   refused; record-login-success! takes it back - or the milliseconds still to wait. A known device (see
+   known-device?) is held to its own pause only."
+  ([client] (claim-login-attempt! client false))
+  ([client known-device?]
   (let [now (System/currentTimeMillis)
-        [old new] (swap-vals! login-failures
-                              (fn [state] (if (pos? (long (wait-remaining-millis state now)))
-                                            state
-                                            (failure-after state now))))]
-    (if (identical? old new) (wait-remaining-millis old now) 0)))
+        wait (fn [state] (wait-for client known-device? state now))
+        [old new] (swap-vals! login-throttle
+                              (fn [state]
+                                (if (pos? (long (wait state)))
+                                  state
+                                  (-> state
+                                      (update :clients without-old-clients now)
+                                      (update-in [:clients client] failure-after now)
+                                      (update :global failure-after now)))))]
+    (if (identical? old new) (wait old) 0))))
 
 (defn password-from-env-var?
   "True if the password is being supplied via the PLAUNA_PASSWORD environment variable."

@@ -221,14 +221,17 @@
                       client/category-flag-color (constantly nil)
                       client/inbox-or-category-folder-name (fn [_ category _] (if (= "work" category) "Work" "Other"))
                       client/inbox-or-default-category-folder-name (fn [_ category _] (if (= "work" category) "Work" "Other"))
-                      db/email-folder (fn [message-id] (if (= "<placed@x>" message-id) "Work" "Deleted"))
+                      db/email-folder (fn [message-id] (if (#{"<placed@x>" "<elsewhere@x>"} message-id) "Work" "Deleted"))
+                      ;; Both recorded on another account: in place here only where this account holds it.
+                      db/email-location (fn [_] {:folder "Work" :connection-id "other-account"})
                       db/update-email-folder (fn [& _] [{:next.jdbc/update-count 1}])
                       db/update-email-connection (fn [& _] nil)]
-          (is (= [:in-place :not-found :not-found]
+          (is (= [:in-place :not-found :not-found :not-found]
                  (client/move-emails-by-id! "conn-flags" [{:message-id "<placed@x>" :category "work"}
+                                                          {:message-id "<elsewhere@x>" :category "work"}
                                                           {:message-id "<gone-1@x>" :category "work"}
                                                           {:message-id "<gone-2@x>" :category "work"}]))
-              "Already filed counts as in place; a deleted source folder as not found")))
+              "Already filed counts as in place; one of another account that is not here and a deleted source folder as not found")))
       (finally (.stop greenmail)))))
 
 (deftest imap-envelopes-give-sender-and-from

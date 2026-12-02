@@ -228,6 +228,7 @@
                                    :categorization-algorithm]))]
         (when (settings/migrate-from-db-values! db-vals)
           (t/log! :info "Preferences migrated to settings.json.")))
+      (settings/restrict-permissions!)
       (auth/initialize!)
       (t/log! :info "Setting log level according to preferences.")
       (t/set-min-level! (preferences/log-level))

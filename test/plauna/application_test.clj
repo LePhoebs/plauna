@@ -62,6 +62,18 @@
     (is (= :error (:result (app/connect-to-client context "abc"))))
     "auth-type 'oauth2' with no auth provider returns an errorq"))
 
+(deftest a-missing-oauth-provider-does-not-log-the-stored-password
+  ;; The exception is logged with its data, and its text includes that data.
+  (let [database (reify int/DB
+                   (fetch-connection [_ id] {:id id :user "me" :host "imap.example.com" :secret "stored-imap-password"
+                                             :auth-type "oauth2" :auth-provider 2})
+                   (fetch-oauth-token-data [_ _] nil)
+                   (fetch-auth-provider [_ _] nil))
+        result (app/connect-to-client {:db database :client (reify int/EmailClient)} "abc")]
+    (is (= :error (:result result)))
+    (is (= {:connection-id "abc" :user "me" :host "imap.example.com"} (ex-data (:exception result))))
+    (is (not (clojure.string/includes? (str (:exception result)) "stored-imap-password")))))
+
 (deftest oauth2-auth-4
   (let [database (reify int/DB
                    (fetch-connection [_ id] {:id id :auth-type "oauth2" :auth-provider 2})
@@ -91,11 +103,11 @@
   (let [query (atom "")
         database (stub-emails-db #(reset! query %) {:total 10 :size 1 :page 1})]
     (app/fetch-emails {:db database} {:filter "enriched-only" :size 1})
-    (is (= @query {:where [:and [:<> :metadata.category nil] [:<> :metadata.language nil]], :order-by [[:date :desc]]}))
+    (is (= @query {:where [:and [:<> :metadata.category nil] [:<> :metadata.language nil]], :order-by [[:date :desc] [:headers.message-id :desc]]}))
     (app/fetch-emails {:db database} {:filter "without-category" :size 1})
-    (is (= @query {:where [:= :metadata.category nil] :order-by [[:date :desc]]}))
+    (is (= @query {:where [:= :metadata.category nil] :order-by [[:date :desc] [:headers.message-id :desc]]}))
     (app/fetch-emails {:db database} {:size 1})
-    (is (= {:order-by [[:date :desc]]} @query))))
+    (is (= {:order-by [[:date :desc] [:headers.message-id :desc]]} @query))))
 
 (deftest emails-query-search-wo-filter
   (let [query (atom "")
@@ -103,7 +115,7 @@
     (app/fetch-emails {:db database} {:search-text "test text" :size 1})
     (is (= {:where [:in :headers.message-id
                     {:select [:bodies.message-id] :from [:bodies] :where [:like :bodies.content [:escape "%test text%" "\\"]]}]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @query))))
 
 (deftest emails-query-search-filter
@@ -113,7 +125,7 @@
     (is (= {:where [:and [:and [:<> :metadata.category nil] [:<> :metadata.language nil]]
                     [:in :headers.message-id
                      {:select [:bodies.message-id] :from [:bodies] :where [:like :bodies.content [:escape "%test text%" "\\"]]}]]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @query))))
 
 (deftest emails-query-uses-mariadb-fulltext-with-short-term-fallback
@@ -737,7 +749,7 @@
     (is (= {:where [:in :headers.message-id
                     {:select [:bodies.message-id] :from [:bodies]
                      :where [:like :bodies.content [:escape "%someone@example.com%" "\\"]]}]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
   "The top Search Text field matches the e-mail body content, not the subject")
 
@@ -763,7 +775,7 @@
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :subject-values ["Invoice" "Newsletter"] :page 1 :size 20})
-    (is (= {:where [:in :headers.subject ["Invoice" "Newsletter"]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:in :headers.subject ["Invoice" "Newsletter"]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Checked subjects are translated into an IN filter on the subject column")
 
 (deftest fetch-emails-no-subject-values-filter-when-empty
@@ -777,14 +789,14 @@
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :subject-values-exclude ["Spam"] :page 1 :size 20})
-    (is (= {:where [:or [:not-in :headers.subject ["Spam"]] [:is :headers.subject nil]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:or [:not-in :headers.subject ["Spam"]] [:is :headers.subject nil]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Excluded subjects match every other subject, including emails without a subject (NOT IN is UNKNOWN for NULL)")
 
 (deftest fetch-emails-distinguishes-no-subjects-from-an-unfiltered-subject-list
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})
         result (app/fetch-emails {:db db} {:filter "all" :subject-values-none "true" :page 1 :size 20})]
-    (is (= {:where [:= 1 0] :order-by [[:date :desc]]} @captured)
+    (is (= {:where [:= 1 0] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)
         "An explicitly empty selection matches no rows instead of resetting the filter")
     (is (true? (get-in result [:parameters :subject-filter-active?])))
     (is (= "0" (get-in result [:parameters :subject-filter-badge])))
@@ -799,7 +811,7 @@
                     {:select [:communications.message-id] :from [:communications]
                      :where [:and [:in :communications.type ["sender" ":sender" "from"]]
                                   [:in :communications.contact-key ["key-1" "key-2"]]]}]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
   "Checked senders are translated into a message-id semi-join by contact-key")
 
@@ -811,7 +823,7 @@
                     {:select [:communications.message-id] :from [:communications]
                      :where [:and [:in :communications.type ["receiver" ":receiver"]]
                                   [:in :communications.contact-key ["key-3"]]]}]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
   "Checked recipients are translated into a message-id semi-join by contact-key, using the receiver type")
 
@@ -825,7 +837,7 @@
                           {:select [:communications.message-id] :from [:communications]
                            :where [:and [:in :communications.type ["sender" ":sender" "from"]]
                                         [:in :communications.contact-key ["key-1"]]]}]]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
   "Excluded senders hide exactly the e-mails involving them; an e-mail without any sender row (Cc-only, unparseable From) is kept, like the subject filter keeps missing subjects")
 
@@ -837,7 +849,7 @@
                           {:select [:communications.message-id] :from [:communications]
                            :where [:and [:in :communications.type ["receiver" ":receiver"]]
                                         [:in :communications.contact-key ["key-3"]]]}]]
-            :order-by [[:date :desc]]}
+            :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
   "Excluded recipients hide exactly the e-mails addressed to them; an e-mail where the user was only in Cc is not hidden by unchecking somebody else")
 
@@ -868,21 +880,21 @@
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids ["2" "3"] :page 1 :size 20})
-    (is (= {:where [:in :metadata.category [2 3]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:in :metadata.category [2 3]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Selected numeric category ids are translated into an IN filter")
 
 (deftest fetch-emails-applies-uncategorized-filter
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids [app/uncategorized-token] :page 1 :size 20})
-    (is (= {:where [:= :metadata.category nil] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:= :metadata.category nil] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Selecting only the 'n/a' checkbox filters to e-mails with no category")
 
 (deftest fetch-emails-applies-mixed-category-filter
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids ["1" app/uncategorized-token] :page 1 :size 20})
-    (is (= {:where [:or [:in :metadata.category [1]] [:= :metadata.category nil]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:or [:in :metadata.category [1]] [:= :metadata.category nil]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Selecting both real categories and 'n/a' ORs the two conditions together")
 
 (deftest fetch-emails-no-category-filter-when-empty
@@ -898,28 +910,28 @@
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids-exclude ["2" "3"] :page 1 :size 20})
-    (is (= {:where [:or [:not-in :metadata.category [2 3]] [:= :metadata.category nil]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:or [:not-in :metadata.category [2 3]] [:= :metadata.category nil]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Excluded category ids match everything else, including uncategorized e-mails")
 
 (deftest fetch-emails-applies-category-ids-exclude-uncategorized-only
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids-exclude [app/uncategorized-token] :page 1 :size 20})
-    (is (= {:where [:<> :metadata.category nil] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:<> :metadata.category nil] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Excluding only 'n/a' requires a real (non-null) category")
 
 (deftest fetch-emails-applies-mixed-category-exclude-filter
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids-exclude ["1" app/uncategorized-token] :page 1 :size 20})
-    (is (= {:where [:and [:<> :metadata.category nil] [:not-in :metadata.category [1]]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:and [:<> :metadata.category nil] [:not-in :metadata.category [1]]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Excluding both a real category and 'n/a' requires a non-null, non-excluded category")
 
 (deftest fetch-emails-category-include-wins-over-exclude
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
     (app/fetch-emails {:db db} {:filter "all" :category-ids ["1"] :category-ids-exclude ["2"] :page 1 :size 20})
-    (is (= {:where [:in :metadata.category [1]] :order-by [[:date :desc]]} @captured)))
+    (is (= {:where [:in :metadata.category [1]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "If both are somehow present, include takes precedence (the UI only ever sends one)")
 
 (deftest category-checklist-marks-applied-selections

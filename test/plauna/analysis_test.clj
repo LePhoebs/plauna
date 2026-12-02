@@ -2,7 +2,8 @@
   (:require [clojure.test :refer :all]
             [clojure.string :as s]
             [clojure.java.io :as io]
-            [plauna.analysis :as analysis]))
+            [plauna.analysis :as analysis]
+            [plauna.util.text-transform :as tt]))
 
 ;; Normalization tests
 
@@ -327,3 +328,8 @@
 (deftest stored-scores-need-a-language-and-tokens
   (is (nil? (analysis/category-scores-for-tokens-text "subject:hello" nil)) "No language, no model to ask")
   (is (nil? (analysis/category-scores-for-tokens-text "  " "de")) "No tokens, nothing to score"))
+
+(deftest broken-rtf-yields-no-text-instead-of-an-error
+  (is (= "Hello" (s/trim (tt/rtf->string "{\\rtf1\\ansi Hello}"))))
+  (is (= "" (tt/rtf->string "{\\rtf1{\\colortbl;\\red0\\green0\\blue0;}\\cf2 Text}")) "A colour beyond the colour table")
+  (is (= "" (tt/rtf->string "{\\rtf1 Text}}}}")) "Too many closing braces"))

@@ -24,6 +24,44 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug Fixes
 
+- With at least one OAuth provider, the provider table of an account page left a `<form>` open inside
+  the table, so the browser dropped the next form on the page: "Save" of the second provider did
+  nothing, and the first "Retry"/"Move" button below the card submitted the wrong form. The forms now
+  sit outside the table.
+- A text part with a Content-Transfer-Encoding the mail library does not know (`8-bit`, `utf-8`) made
+  the whole message unreadable over IMAP, for good; its raw bytes are now read as its text.
+- One e-mail with broken RTF (or any other content that cannot be analysed) no longer fails every
+  training and scoring run that reaches it; it counts as an e-mail without text features. An e-mail
+  deleted while its page was being analysed no longer fails the run either.
+- The category folder scan no longer takes back a category cleared or changed in Plauna (without
+  moving the e-mail) shortly after Plauna filed the e-mail, and it no longer learns from the trash
+  when a category files its e-mails there.
+- "Deselect all, then check the wanted values" in a truncated Subject/From/To checklist now always
+  shows exactly the checked values, also when more than half are checked or the column was filtered
+  already.
+- Going back to the e-mail list from another page reloads it instead of restoring hidden filter fields
+  that a view button or checklist had changed before leaving.
+- Choosing a category that was deleted in another tab is refused before anything moves (it used to
+  move the e-mail toward a folder named after no category and then fail with "500"), and the e-mail
+  page saves only a real language code, trimmed.
+- A category change on the e-mail page and the clearing of the old category's holding-folder or trash
+  mark are saved in one transaction.
+- Recategorizing an e-mail whose source and target folder are the same no longer records it on another
+  account when its own account is offline; that account must really hold it.
+- The clean-up's last check before moving an e-mail uses the category's current days, so correcting
+  "Days until the trash" during a run stops it for the e-mails still ahead.
+- An e-mail without Message-ID got a different stand-in id over IMAP (from its Sender header) than
+  from an mbox (its From address) and could be stored twice; IMAP now uses From as well, and an e-mail
+  stored under the old id keeps it.
+- The e-mail list sorts by Message-ID after the date, so e-mails with the same date can no longer
+  appear on two pages (or none) on MariaDB.
+- Statistics count the e-mails per year in Plauna's time zone; SQLite counted in UTC and MariaDB in its
+  session's zone.
+- The SQLite → MariaDB copy repairs rows that point at deleted categories, accounts or providers
+  (left over from before SQLite enforced these references) instead of failing on them, fits old body
+  rows to MariaDB's columns, and keeps every insert statement below the packet limit.
+- SQLite schema migrations run without foreign keys, so a table rebuild can no longer delete or fail
+  on the rows that point at the rebuilt table.
 - Importing an mbox no longer re-categorizes e-mails Plauna has stored already: a second import of the
   same file used to overwrite every stored category, manual ones included, with the model's guess and
   duplicated the attachment rows.
@@ -252,6 +290,18 @@ All notable changes to this project will be documented in this file.
 
 ### 🛡️ Hardening
 
+- Plauna may no longer be shown in a frame of another page (`X-Frame-Options: DENY`,
+  `Content-Security-Policy: frame-ancestors 'none'`), against clickjacking.
+- The login pause belongs to the client address that made the wrong guesses (IPv6 by its /64), so a
+  guessing script can no longer keep the administrator out. All clients together keep a ceiling of
+  one checked attempt every five seconds after 20 failures, except browsers that logged in before
+  (signed `plauna-device` cookie). Behind the mTLS proxy, `X-Real-IP` names the client, but only on
+  requests carrying the proxy secret.
+- Logging out is a POST and ends the session on the server: a copy of the cookie is refused afterwards.
+  A session without its login time is no longer accepted.
+- A connection set to OAuth without a provider no longer writes its stored password into the log.
+- `settings.json` (session key, proxy secret) is readable by its owner only.
+- The Forgejo workflow pins `actions/checkout` to a commit.
 - Every state-changing request a browser sends from another site (`Sec-Fetch-Site`; in older browsers
   `Origin`, else `Referer`) is refused, not only those authenticated by a client certificate: SameSite
   treats every service under the same domain as the same site.

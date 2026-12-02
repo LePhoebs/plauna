@@ -27,11 +27,14 @@
 
 (defonce ^:private mariadb-pool (atom nil))
 
-(defn sqlite-url []
+(defn sqlite-url
   ;; foreign_keys is a connection-scoped pragma, and every jdbc/execute! may open a fresh
   ;; connection — putting it in the URL is the only way it reliably applies everywhere.
-  (str "jdbc:sqlite:" (files/path-to-db-file)
-       "?busy_timeout=30000&journal_mode=WAL&synchronous=NORMAL&foreign_keys=true"))
+  ([] (sqlite-url true))
+  ([foreign-keys?]
+   (str "jdbc:sqlite:" (files/path-to-db-file)
+        "?busy_timeout=30000&journal_mode=WAL&synchronous=NORMAL"
+        (when foreign-keys? "&foreign_keys=true"))))
 
 (def mariadb-retry-initial-ms
   "Pause after the first failed attempt to reach MariaDB at startup. It doubles after every further
@@ -112,9 +115,15 @@
 (defn flyway []
   (let [location (if (= :mariadb @active-db-type)
                    "classpath:db/migration/mariadb"
-                   "classpath:db/migration/sqlite")]
+                   "classpath:db/migration/sqlite")
+        ;; SQLite changes a table by building a new one and dropping the old one. With foreign keys on,
+        ;; DROP TABLE first deletes every row - cascading into bodies, metadata, scores and tokens, or
+        ;; failing on a reference without ON DELETE. The schema changes therefore run without them.
+        datasource (if (and (nil? @mariadb-pool) (not= :mariadb @active-db-type))
+                     (jdbc/get-datasource {:jdbcUrl (sqlite-url false)})
+                     (ds))]
     (.load (doto (Flyway/configure)
-             (.dataSource (ds))
+             (.dataSource datasource)
              (.locations ^"[Ljava.lang.String;" (into-array String [location]))))))
 
 (def my-addresses (atom #{}))
@@ -575,12 +584,23 @@
           (async/close! parsed-chan)
           (async/close! enriched-chan))))))
 
-(defn honey-time-buckets []
-  (if (mariadb?)
-    {:yearly  [:year [:from_unixtime :date]]
-     :monthly [:date_format [:from_unixtime :date] "%Y-%m"]}
-    {:yearly  [:strftime "%Y" [:datetime :date "unixepoch"]]
-     :monthly [:strftime "%Y-%m" [:datetime :date "unixepoch"]]}))
+(defn- new-year-offset-seconds
+  "The UTC offset of zone when the current year began: the offset that decides in which year an e-mail
+   near the turn of the year falls."
+  [^java.time.ZoneId zone]
+  (let [new-year (.atStartOfDay (java.time.LocalDate/of (.getYear (java.time.LocalDate/now zone)) 1 1) zone)]
+    (.getTotalSeconds (.getOffset new-year))))
+
+(defn year-bucket
+  "The year of an e-mail's date in zone (Plauna's time zone, as the list's date filter uses it), as a
+   SQL expression. The date is shifted by the zone's New Year offset and read as UTC: FROM_UNIXTIME
+   would use the MariaDB session's zone, and SQLite's unixepoch is UTC, so the same e-mail used to count
+   in different years on the two databases."
+  [zone]
+  (let [shifted [:+ :date [:inline (new-year-offset-seconds zone)]]]
+    (if (mariadb?)
+      [:year [:timestampadd :second shifted [:inline "1970-01-01"]]]
+      [:strftime [:inline "%Y"] shifted [:inline "unixepoch"]])))
 
 (defonce ^:private email-category-locks (atom {}))
 
@@ -601,12 +621,12 @@
                    (dissoc active message-id)
                    (update-in active [message-id :users] dec))))))))
 
-(defn update-metadata [message_id category cat-confidence language lang-confidence]
+(defn- update-metadata-on [connectable message_id category cat-confidence language lang-confidence]
   (if (mariadb?)
-    (jdbc/execute! (ds)
+    (jdbc/execute! connectable
       ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
        message_id category cat-confidence language lang-confidence])
-    (jdbc/execute! (ds) (-> (insert-into :metadata)
+    (jdbc/execute! connectable (-> (insert-into :metadata)
                             (values [{:message_id          message_id
                                       :category            category
                                       :category_modified   (sql-now)
@@ -623,14 +643,30 @@
                                                        :language_confidence)))
                             (honey/format)))))
 
+(defn update-metadata [message_id category cat-confidence language lang-confidence]
+  (update-metadata-on (ds) message_id category cat-confidence language lang-confidence))
+
+(defn- category-changed-on [connectable message-id]
+  (jdbc/execute! connectable (honey/format {:update :metadata
+                                            :set    {:expired-at nil :archived-at nil :categorized-at (epoch-seconds)}
+                                            :where  [:= :message-id message-id]})))
+
 (defn category-changed!
   "Record that an e-mail just got a different category: from now on it is an e-mail of the new
    category. Its retention counts from now (categorized_at), and a retention or archive mark from the
    previous category is cleared, so the new category's retention and flag handling see it again."
   [message-id]
-  (jdbc/execute! (ds) (honey/format {:update :metadata
-                                     :set    {:expired-at nil :archived-at nil :categorized-at (epoch-seconds)}
-                                     :where  [:= :message-id message-id]})))
+  (category-changed-on (ds) message-id))
+
+(defn save-metadata!
+  "Write an e-mail's category and language (see update-metadata) and, when category-changed?, record
+   the change (see category-changed!) in one transaction: the new category alone, with the holding
+   folder or trash mark of the old one still set, would let the next clean-up move the e-mail on as if
+   it had kept its old category."
+  [message-id category cat-confidence language lang-confidence category-changed?]
+  (jdbc/with-transaction [tx (ds)]
+    (update-metadata-on tx message-id category cat-confidence language lang-confidence)
+    (when category-changed? (category-changed-on tx message-id))))
 
 (defn update-metadata-category
   "Set the category of a stored e-mail. Every caller changes the category, so in the same statement
@@ -692,14 +728,15 @@
     (when row {:folder (:folder row) :connection-id (:connection-id row)})))
 
 (defn email-category-state
-  "What Plauna knows about a stored e-mail's category and location: {:category-id :folder :connection-id}
-   (each nil when unknown), or nil when no e-mail with this message-id is stored."
+  "What Plauna knows about a stored e-mail's category and location: {:category-id :category-confidence
+   :folder :connection-id} (each nil when unknown), or nil when no e-mail with this message-id is stored."
   [message-id]
-  (let [row (jdbc/execute-one! (ds) (honey/format {:select [:headers.message-id :metadata.category :metadata.folder :metadata.connection-id]
+  (let [row (jdbc/execute-one! (ds) (honey/format {:select [:headers.message-id :metadata.category :metadata.category-confidence :metadata.folder :metadata.connection-id]
                                                    :from   :headers
                                                    :left-join [:metadata [:= :metadata.message-id :headers.message-id]]
                                                    :where  [:= :headers.message-id message-id]}) builder-function-kebab)]
-    (when row {:category-id (:category row) :folder (:folder row) :connection-id (:connection-id row)})))
+    (when row {:category-id (:category row) :category-confidence (:category-confidence row)
+               :folder (:folder row) :connection-id (:connection-id row)})))
 
 (defn category-folder-watermark
   "How far the category folder scan has read folder of the connection: {:uid-validity :last-uid}, or nil
@@ -855,18 +892,32 @@
 
 (defn save-training-tokens!
   "Cache classification tokens ({message-id tokens}) produced by the given tokenizer version; an
-   existing row is replaced."
+   existing row is replaced. Tokens of an e-mail deleted in the meantime are left out: computing a page
+   takes a while, and one vanished e-mail must not fail a training or scoring run (see
+   replace-category-scores!)."
   [tokens-by-id version]
   (when (seq tokens-by-id)
-    (let [now (epoch-seconds)
-          insert (builder/for-insert-multi :training_tokens
-                                           [:message_id :tokens :generated_at :version]
-                                           (mapv (fn [[id tokens]] [id tokens now version]) tokens-by-id)
-                                           {})]
-      (jdbc/execute! (ds)
-                     (if (mariadb?)
-                       (conj (rest insert) (str (first insert) " ON DUPLICATE KEY UPDATE tokens = VALUES(tokens), generated_at = VALUES(generated_at), version = VALUES(version)"))
-                       (conj (rest insert) (string/replace-first (first insert) #"^INSERT" "INSERT OR REPLACE")))))))
+    (jdbc/with-transaction [tx (ds)]
+      (let [ids (vec (keys tokens-by-id))
+            ;; A write first: on SQLite it takes the write lock (waiting for it like any write), so no
+            ;; e-mail can vanish between the check below and the INSERT. A transaction that read first
+            ;; would fail at once when another connection writes. The rows are replaced anyway.
+            _ (jdbc/execute! tx (into [(str "DELETE FROM training_tokens WHERE message_id IN (" (in-clause-placeholders (count ids)) ")")]
+                                      ids))
+            ;; MariaDB: the shared lock keeps the found headers until the commit.
+            existing (into #{} (map :message_id)
+                           (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count ids)) ")"
+                                                         (when (mariadb?) " LOCK IN SHARE MODE"))]
+                                                   ids)
+                                          builder-function))
+            now (epoch-seconds)
+            rows (into [] (keep (fn [[id tokens]] (when (existing id) [id tokens now version]))) tokens-by-id)]
+        (when (seq rows)
+          (let [insert (builder/for-insert-multi :training_tokens [:message_id :tokens :generated_at :version] rows {})]
+            (jdbc/execute! tx
+                           (if (mariadb?)
+                             (conj (rest insert) (str (first insert) " ON DUPLICATE KEY UPDATE tokens = VALUES(tokens), generated_at = VALUES(generated_at), version = VALUES(version)"))
+                             (conj (rest insert) (string/replace-first (first insert) #"^INSERT" "INSERT OR REPLACE"))))))))))
 
 (defn delete-training-tokens!
   "Drop the cached tokens of a message whose content changed, so the next training recomputes them."
@@ -1121,14 +1172,28 @@
                                             :order-by [[retention-date :asc]]))
                   builder-function-kebab)))
 
+(declare category-by-id)
+
+(defn- positive-days
+  "A category's days as stored, or nil when the setting is off."
+  [days]
+  (when (and (integer? days) (pos? (long days))) (long days)))
+
 (defn still-expired?
-  "Check that the selected candidate is still expired in the same category, account and folder."
+  "Check that the selected candidate is still expired in the same category, account and folder: by the
+   cutoff the run started with and by the category's settings as they are now. A retention that was
+   switched off or lengthened while the run goes on (a typo corrected) stops it for the e-mails still
+   ahead, and a holding folder set meanwhile keeps the others out of the trash."
   [{:keys [message-id category-id cutoff archived-only? connection-id folder]}]
-  (let [sql (honey/format (-> (expired-email-query category-id cutoff archived-only?)
-                              (assoc :select [:metadata.folder :metadata.connection-id])
-                              (update :where conj [:= :metadata.message-id message-id])))
-        current (jdbc/execute-one! (ds) sql builder-function-kebab)]
-    (= {:folder folder :connection-id connection-id} current)))
+  (let [{:keys [retention_days archive_days]} (category-by-id category-id)]
+    (when-let [days (positive-days retention_days)]
+      (let [current-cutoff (- (epoch-seconds) (* 86400 days))
+            sql (honey/format (-> (expired-email-query category-id (min (long cutoff) current-cutoff)
+                                                       (or archived-only? (some? (positive-days archive_days))))
+                                  (assoc :select [:metadata.folder :metadata.connection-id])
+                                  (update :where conj [:= :metadata.message-id message-id])))
+            current (jdbc/execute-one! (ds) sql builder-function-kebab)]
+        (= {:folder folder :connection-id connection-id} current)))))
 
 (defn- archive-due-query [category-id cutoff]
   (update (located-category-emails category-id) :where conj
@@ -1148,13 +1213,16 @@
 
 (defn still-archive-due?
   "Check that the selected candidate is still due for the holding folder in the same category, account
-   and folder."
+   and folder: by the cutoff the run started with and by the category's days as they are now (see
+   still-expired?)."
   [{:keys [message-id category-id cutoff connection-id folder]}]
-  (let [sql (honey/format (-> (archive-due-query category-id cutoff)
-                              (assoc :select [:metadata.folder :metadata.connection-id])
-                              (update :where conj [:= :metadata.message-id message-id])))
-        current (jdbc/execute-one! (ds) sql builder-function-kebab)]
-    (= {:folder folder :connection-id connection-id} current)))
+  (when-let [days (positive-days (:archive_days (category-by-id category-id)))]
+    (let [current-cutoff (- (epoch-seconds) (* 86400 days))
+          sql (honey/format (-> (archive-due-query category-id (min (long cutoff) current-cutoff))
+                                (assoc :select [:metadata.folder :metadata.connection-id])
+                                (update :where conj [:= :metadata.message-id message-id])))
+          current (jdbc/execute-one! (ds) sql builder-function-kebab)]
+      (= {:folder folder :connection-id connection-id} current))))
 
 (defn mark-email-archived!
   "Record that an e-mail was moved to its category's holding folder. Its retention counts from now, and
@@ -1319,10 +1387,6 @@
 
 (defn body-parts-for-options [] "SELECT * FROM bodies INNER JOIN metadata ON metadata.message_id = bodies.message_id")
 
-(defn time-bucket-for-honey [key]
-  (let [buckets (honey-time-buckets)]
-    (get buckets key (:yearly buckets))))
-
 (defn convert-to-count [sql-result entity]
   (let [sql (first sql-result)
         ;; replace-first (not replace): a WHERE ... IN (SELECT ... FROM ...) subquery (e.g. the "From"
@@ -1461,11 +1525,11 @@
   (map core.email/map->Participant (jdbc/execute! (ds) (data->sql entity-clause sql-clause) builder-function-kebab)))
 
 (defn email-statistics-query
-  "Build a portable query that counts e-mails in database-side time buckets. The expression itself is
-   repeated in GROUP BY and ORDER BY instead of referring to a SELECT alias. In particular, never use
-   `interval` as an unquoted alias: INTERVAL is reserved by MariaDB."
-  [period]
-  (let [time-bucket (time-bucket-for-honey period)]
+  "Build a portable query that counts e-mails per year of their date in zone (see year-bucket). The
+   expression itself is repeated in GROUP BY and ORDER BY instead of referring to a SELECT alias. In
+   particular, never use `interval` as an unquoted alias: INTERVAL is reserved by MariaDB."
+  [zone]
+  (let [time-bucket (year-bucket zone)]
     {:select [[time-bucket :time-bucket]
               [[:count :headers.message-id] :count]]
      :from [:headers]
@@ -1473,13 +1537,10 @@
      :group-by [time-bucket]
      :order-by [[time-bucket :asc]]}))
 
-(defn email-statistics-by-period [period]
+(defn yearly-email-stats [zone]
   (jdbc/execute! (ds)
-                 (honey/format (email-statistics-query period))
+                 (honey/format (email-statistics-query zone))
                  builder-function-kebab))
-
-(defn yearly-email-stats []
-  (email-statistics-by-period :yearly))
 
 (defn query-db [honeysql-query]
   (jdbc/execute! (ds) (honey/format honeysql-query) builder-function-kebab))

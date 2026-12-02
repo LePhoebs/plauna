@@ -557,7 +557,10 @@
         (let [auth-provider (int/fetch-auth-provider db (:auth-provider connection))
               oauth-data (int/fetch-oauth-token-data db id)]
           (cond
-            (nil? auth-provider) (throw (ex-info "Auth type is 'oauth2' but there is no auth provider." {:connection connection}))
+            ;; Only the id and address in the data: the exception is logged with its data, and the
+            ;; connection record holds the stored password.
+            (nil? auth-provider) (throw (ex-info "Auth type is 'oauth2' but there is no auth provider."
+                                                 {:connection-id id :user (:user connection) :host (:host connection)}))
             (or (nil? oauth-data) (nil? (:access-token oauth-data)) (nil? (:refresh-token oauth-data)))
             (do
               (t/log! :warn ["Connection" (:user connection) (:host connection) "is set to use oauth2 but has no tokens in the db. You need to login manually from the 'Connections' page first."])
@@ -806,10 +809,12 @@
                                (sender-keys->where from-selection date-filter-active?)
                                (recipient-keys->where to-selection date-filter-active?)
                                (category-ids->where category-selection)])
-        ;; Model suggestions come most likely first: the list is meant to be reviewed from the top.
+        ;; Model suggestions come most likely first: the list is meant to be reviewed from the top. The
+        ;; Message-ID last makes the order total: rows with the same date (or none) could otherwise come
+        ;; in another order for each page on MariaDB, and one would show up twice while another never did.
         customization-clause (cond-> {:order-by (if (= "model" (:method suggestion))
-                                                  [[(suggestion-score (:category-id suggestion)) :desc] [:date :desc]]
-                                                  [[:date :desc]])}
+                                                  [[(suggestion-score (:category-id suggestion)) :desc] [:date :desc] [:headers.message-id :desc]]
+                                                  [[:date :desc] [:headers.message-id :desc]])}
                                where (assoc :where where))
         page-req (page/page-request (:page parameters) (:size parameters))
         ;; :with-bodies false — the list renders no body content, so don't materialize
@@ -1228,6 +1233,10 @@
    - a stored e-mail with another (or no) category takes the folder's category as an explicit user
      decision (confidence 1.0, like a change on the e-mail page) and its new location: :learned
    - a stored e-mail that already has that category only gets its location recorded: :confirmed
+   - a stored e-mail that is still where Plauna last recorded it (nobody moved it since) and whose
+     category was decided by hand (confidence 1.0) keeps it: one set in Plauna after the filing -
+     cleared, or changed without moving the e-mail - is the newer decision. :confirmed as well. A
+     model's guess (a folder parse records the folder it read, too) still gives way to the folder
    - an unknown e-mail is read with read-email (returning {:email :message}), saved with the folder's
      category and left where it is: :saved
    category is {:id :name}; folder is the open IMAP folder, folder-name its full name. flag-job!
@@ -1251,6 +1260,11 @@
 
       (and (some? (:category-id state)) (== (:category-id state) (:id category)))
       (do (record-location!) :confirmed)
+
+      (and (= folder-name (:folder state))
+           (or (nil? connection-id) (= connection-id (:connection-id state)))
+           (some-> (:category-confidence state) double (>= 1.0)))
+      :confirmed
 
       :else
       (do (int/update-email-category db message-id (:id category) 1.0)

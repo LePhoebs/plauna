@@ -83,6 +83,15 @@ the category page; flag colors, "No category" (was "n/a"), the training labels a
 translated; model assignments stay below a confidence of 1.0; template values inside scripts are
 encoded as JSON strings.
 
+* Review of the whole code (December 2026)
+
+Four independent reviews (data layer, mail processing, server and interface, security) found no
+critical hole. Fixed afterwards, among others: the provider table's forms (an unclosed form inside the
+table made the browser drop the next form on the account page), "deselect all, then check" in a
+truncated checklist now always means "only these", the e-mail list reloads when the browser restores
+it from its back/forward cache, "Logout" is a button that posts (it ends the session on the server),
+and Plauna can no longer be framed by another page. The full list is in CHANGELOG.md.
+
 * Ideas for later
 
 - *Remaining English texts*: the composed messages about folder parse runs, retries, moves and the
