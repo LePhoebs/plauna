@@ -542,3 +542,12 @@
 (deftest flag-colors-are-named-in-the-interface-language
   (binding [plauna.i18n/*lang* :de]
     (is (= ["Rot" "Orange" "Gelb" "Grün" "Blau" "Lila" "Grau"] (mapv :label (markup/flag-colors))))))
+
+(deftest templates-use-any-and-all-instead-of-or-and-and
+  ;; Selmer has no "or"/"and" in {% if %} (it has {% if any a b %} and {% if all a b %}). Such a tag only
+  ;; fails when it is first rendered after a start - a 500 - and then silently counts as false: the
+  ;; database page's migration card went missing that way.
+  (doseq [^java.io.File file (.listFiles (clojure.java.io/file "resources/templates"))
+          :when (str/ends-with? (.getName file) ".html")]
+    (is (nil? (re-find #"\{%-?\s*(?:if|elif)\s[^%]*\s(?:or|and)\s[^%]*%\}" (slurp file)))
+        (.getName file))))
