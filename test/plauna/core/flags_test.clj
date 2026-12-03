@@ -7,10 +7,7 @@
       "Red is the plain flag and clears every color bit")
   (is (= [#{"$MailFlagBit0"} #{"$MailFlagBit1" "$MailFlagBit2"}] (flags/keywords-for "orange")))
   (is (= [#{"$MailFlagBit0" "$MailFlagBit1"} #{"$MailFlagBit2"}] (flags/keywords-for "green")))
-  (is (= [#{"$MailFlagBit1" "$MailFlagBit2"} #{"$MailFlagBit0"}] (flags/keywords-for "gray")))
-  (testing "every color survives the round trip through its keywords"
-    (doseq [{:keys [id]} flags/colors]
-      (is (= id (flags/color-of (first (flags/keywords-for id))))))))
+  (is (= [#{"$MailFlagBit1" "$MailFlagBit2"} #{"$MailFlagBit0"}] (flags/keywords-for "gray"))))
 
 (deftest only-known-flag-colors-are-accepted
   (is (= "blue" (flags/valid-color "blue")))

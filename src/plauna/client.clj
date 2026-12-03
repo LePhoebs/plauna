@@ -37,15 +37,7 @@
 
 (defonce health-checks (atom {}))
 
-(declare connect)
-
-(declare reconnect)
-
-(declare start-monitoring)
-
 (declare stop-monitoring)
-
-(declare schedule-health-checks)
 
 (declare refresh-access-token)
 
@@ -212,7 +204,7 @@
        (catch Throwable e
          (t/log! {:level :warn :error e} ["Error while" label "- continuing with the remaining teardown steps."]))))
 
-(defrecord ConnectionData [config ^Store store ^Folder folder ^IdleManager idle-manager capabilities ^MessageCountListener message-count-listener]
+(defrecord ConnectionData [config ^Store store ^Folder folder ^IdleManager idle-manager ^MessageCountListener message-count-listener]
   AutoCloseable
   (close [this]
     (t/log! :info "Closing the idle manager, removing from health checks, closing the folder and the store.")
@@ -221,8 +213,6 @@
     (swap! health-checks dissoc (:id config))
     (attempt-close-step! "closing the monitored folder" #(close-folder-without-expunge! folder))
     (attempt-close-step! "closing the store" #(when store (.close store)))))
-
-(defn get-connections [] (vals @connections))
 
 (defn connection-data-from-id ^ConnectionData [id]
   (get @connections id))
@@ -487,13 +477,6 @@
          participants)))
 
 ;; Calls
-
-(defn capability-name [^IMAPStore store ^String cap-name]
-  (when (.hasCapability store cap-name)
-    (keyword (clojure.string/lower-case cap-name))))
-
-(defn capabilities [^Store store]
-  (filterv some? (mapv #(capability-name store %) ["MOVE"])))
 
 (declare new-idle-manager)
 
@@ -1448,7 +1431,7 @@
             ;; that a failed connect attempt would otherwise leak every time.
             idle-manager (new-idle-manager connection-config)
             listener (message-count-listener id folder folder-name-to-monitor context)
-            connection-data (->ConnectionData connection-config store folder idle-manager (capabilities store) listener)]
+            connection-data (->ConnectionData connection-config store folder idle-manager listener)]
         (.addConnectionListener ^Store store (store-connection-listener id context))
         ;; Registering may close a previous registration of this id (marking that close as intentional),
         ;; so only afterwards is the fresh, deliberately opened store cleared of earlier intentional closes.
@@ -1733,13 +1716,8 @@
 (defn reconnect [^ConnectionData connection-data]
   (try
     (t/log! :info ["Trying to reconnect to" (-> connection-data .config :host) "as" (-> connection-data .config :user)])
-    (if (connected? connection-data)
-      (do
-        (t/log! :info ["IMAP store is already connected for" (-> connection-data .config :user) "- leaving it open."])
-        connection-data)
-      (do
-        (when (oauth2? (.config connection-data)) (refresh-access-token (.config connection-data)))
-        (login (.config connection-data) (.store connection-data))))
+    (when (oauth2? (.config connection-data)) (refresh-access-token (.config connection-data)))
+    (login (.config connection-data) (.store connection-data))
     (catch AuthenticationFailedException e (t/log! :error e))))
 
 (defn start-monitoring [connection-data _context]
@@ -1827,10 +1805,6 @@
       (do (t/log! :info ["Connection" (:id config) "was replaced while connecting; not scheduling a health check for the replaced one."])
           (.cancel ^ScheduledFuture scheduled-future true)))
     connection-data))
-
-(defn folder-from-connection [connection-data folder-name]
-  (let [^Store store (:store connection-data)]
-    (open-folder-in-store store folder-name)))
 
 (defn id-from-connection [connection-data] (get-in connection-data [:config :id]))
 

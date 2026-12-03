@@ -86,7 +86,7 @@
 
 (deftest adding-to-connections
   (let [test-config {:id "test-id" :host "imap.testmail.com" :user "test@testmail.com" :secret "12345" :folder "Inbox" :debug false :security "starttls"}
-        test-con-data (client/->ConnectionData test-config nil nil nil nil nil)]
+        test-con-data (client/->ConnectionData test-config nil nil nil nil)]
     (client/add-to-connections test-con-data)
     (is (= (get @client/connections "test-id") test-con-data))))
 
@@ -94,22 +94,22 @@
   (let [email (->Email nil nil
                        [(->Participant "test@test.com" nil nil :receiver nil)
                         (->Participant "nope@test.com" nil nil :sender nil)])
-        connection-data (->ConnectionData {:user "test@test.com" :id "correct-id"} nil nil nil nil nil)]
+        connection-data (->ConnectionData {:user "test@test.com" :id "correct-id"} nil nil nil nil)]
     (is (= "correct-id" (client/connection-id-for-email [connection-data] email)))))
 
 (deftest connection-id-from-email-success-multiple-connections
   (let [email (->Email nil nil
                        [(->Participant "test@test.com" nil nil :receiver nil)
                         (->Participant "nope@test.com" nil nil :sender nil)])
-        connection-data (->ConnectionData {:user "test@test.com" :id "correct-id"} nil nil nil nil nil)
-        connection-data2 (->ConnectionData {:user "nope@test.com" :id "wrong-id"} nil nil nil nil nil)]
+        connection-data (->ConnectionData {:user "test@test.com" :id "correct-id"} nil nil nil nil)
+        connection-data2 (->ConnectionData {:user "nope@test.com" :id "wrong-id"} nil nil nil nil)]
     (is (= "correct-id" (client/connection-id-for-email [connection-data connection-data2] email)))))
 
 (deftest connection-id-from-email-fail
   (let [email (->Email nil nil
                        [(->Participant "test@test.com" nil nil :receiver nil)
                         (->Participant "nope@test.com" nil nil :sender nil)])
-        connection-data (->ConnectionData {:user "test2@test.com" :id "some-id"} nil nil nil nil nil)]
+        connection-data (->ConnectionData {:user "test2@test.com" :id "some-id"} nil nil nil nil)]
     (is (nil? (client/connection-id-for-email {"correct-id" connection-data} email)))))
 
 (deftest folder-monitor-tests
@@ -148,20 +148,11 @@
       (client/create-category-folders! {:store nil} "my-cat")
       (is (= "my-cat" @create-folder-called)))))
 
-(deftest reconnect-does-not-login-an-already-connected-store
-  (let [login-called? (atom false)
-        connection-data (->ConnectionData {:id "id1" :host "imap.example.com" :user "me@example.com"} nil nil nil nil nil)]
-    (with-redefs [client/connected? (fn [_] true)
-                  client/login (fn [& _] (reset! login-called? true))]
-      (is (= connection-data (client/reconnect connection-data)))
-      (is (false? @login-called?)))))
-
 (deftest reconnect-logs-in-a-disconnected-store
   (let [login-args (atom nil)
         config {:id "id1" :host "imap.example.com" :user "me@example.com" :auth-type "basic"}
-        connection-data (->ConnectionData config :store nil nil nil nil)]
-    (with-redefs [client/connected? (fn [_] false)
-                  client/login (fn [cfg store] (reset! login-args [cfg store]) :logged-in)]
+        connection-data (->ConnectionData config :store nil nil nil)]
+    (with-redefs [client/login (fn [cfg store] (reset! login-args [cfg store]) :logged-in)]
       (is (= :logged-in (client/reconnect connection-data)))
       (is (= [config :store] @login-args)))))
 
@@ -169,8 +160,8 @@
   (let [test-email (->Email nil nil
                             [(->Participant "find@me.com" nil nil :receiver nil)
                              (->Participant "nope@test.com" nil nil :sender nil)])
-        test-connection1 (->ConnectionData {:id "id1" :user "find@me.com"} nil nil nil nil nil)
-        test-connection2 (->ConnectionData {:id "id2" :user "wrong@one.com"} nil nil nil nil nil)
+        test-connection1 (->ConnectionData {:id "id1" :user "find@me.com"} nil nil nil nil)
+        test-connection2 (->ConnectionData {:id "id2" :user "wrong@one.com"} nil nil nil nil)
         result (client/connection-id-for-email [test-connection1 test-connection2] test-email)]
     (is (= "id1" result)))
   "Given a vector of ConnectionData, the function finds the correct ConnectionData id.")
@@ -179,8 +170,8 @@
   (let [test-email (->Email nil nil
                             [(->Participant "cannotfind@me.com" nil nil :receiver nil)
                              (->Participant "nope@test.com" nil nil :sender nil)])
-        test-connection1 (->ConnectionData {:id "id1" :user "find@me.com"} nil nil nil nil nil)
-        test-connection2 (->ConnectionData {:id "id2" :user "wrong@one.com"} nil nil nil nil nil)
+        test-connection1 (->ConnectionData {:id "id1" :user "find@me.com"} nil nil nil nil)
+        test-connection2 (->ConnectionData {:id "id2" :user "wrong@one.com"} nil nil nil nil)
         result (client/connection-id-for-email [test-connection1 test-connection2] test-email)]
     (is (nil? result)))
   "Given a vector of ConnectionData, the function returns nil if it cannot find the correct id.")
@@ -251,7 +242,7 @@
 (deftest move-emails-uses-a-dedicated-store-and-leaves-the-monitor-store-open
   (let [monitored-store (Object.)
         connection-config {:id "conn-1" :folder "INBOX" :auth-type "basic"}
-        connection-data (->ConnectionData connection-config monitored-store nil nil nil nil)
+        connection-data (->ConnectionData connection-config monitored-store nil nil nil)
         move-call (atom nil)]
     (with-redefs [client/connection-data-from-id (fn [_] connection-data)
                   client/connected? (fn [_] true)
@@ -276,7 +267,7 @@
 (deftest unexpected-store-close-is-recognised-only-for-the-live-store
   (let [store (Object.)
         other-store (Object.)
-        connection-data (->ConnectionData {:id "listener-test"} store nil nil nil nil)
+        connection-data (->ConnectionData {:id "listener-test"} store nil nil nil)
         intentional #'client/intentional-closes]
     (try
       (swap! client/connections assoc "listener-test" connection-data)

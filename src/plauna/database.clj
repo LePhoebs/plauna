@@ -126,8 +126,6 @@
              (.dataSource datasource)
              (.locations ^"[Ljava.lang.String;" (into-array String [location]))))))
 
-(def my-addresses (atom #{}))
-
 (defn text-charset-problems
   "The text columns ([{:table_name :column_name :character_set_name}]) that cannot hold every character
    an e-mail may contain, as \"table.column (charset)\" strings. Only utf8mb4 stores all of Unicode,
@@ -301,16 +299,6 @@
       (when (seq bodies)
         (save-bodies tx bodies)))))
 
-(defn delete-bodies-by-ids
-  "Delete the body rows with the given primary-key ids. Used by refetch to drop a specific stale (empty)
-   body row before saving its repaired, content-bearing version. Deleting by id keeps the match exact
-   (and dialect-agnostic) instead of relying on null-safe multi-column SQL."
-  [ids]
-  (when (seq ids)
-    (jdbc/execute! (ds)
-                   (into [(str "DELETE FROM bodies WHERE id IN (" (string/join ", " (repeat (count ids) "?")) ")")]
-                         ids))))
-
 (defn save-contacts
   ([contacts] (save-contacts (ds) contacts))
   ([conn contacts]
@@ -374,17 +362,16 @@
   "Write only the detected language of stored e-mails ([{:message-id :language :language-confidence}]).
    The language re-detection works from e-mails it read earlier; writing their whole metadata row would
    put back a category the user changed meanwhile."
-  ([metadata] (update-metadata-language-batch (ds) metadata))
-  ([conn metadata]
-   (when (seq metadata)
-     (doseq [chunk (partition-all 200 metadata)]
-       (jdbc/execute! conn
-         (into [(str "INSERT INTO metadata (message_id, language, language_confidence) VALUES "
-                     (string/join ", " (repeat (count chunk) "(?, ?, ?)"))
-                     (if (mariadb?)
-                       " ON DUPLICATE KEY UPDATE language = VALUES(language), language_confidence = VALUES(language_confidence)"
-                       " ON CONFLICT(message_id) DO UPDATE SET language = excluded.language, language_confidence = excluded.language_confidence"))]
-               (mapcat (juxt :message-id :language :language-confidence) chunk)))))))
+  [conn metadata]
+  (when (seq metadata)
+    (doseq [chunk (partition-all 200 metadata)]
+      (jdbc/execute! conn
+        (into [(str "INSERT INTO metadata (message_id, language, language_confidence) VALUES "
+                    (string/join ", " (repeat (count chunk) "(?, ?, ?)"))
+                    (if (mariadb?)
+                      " ON DUPLICATE KEY UPDATE language = VALUES(language), language_confidence = VALUES(language_confidence)"
+                      " ON CONFLICT(message_id) DO UPDATE SET language = excluded.language, language_confidence = excluded.language_confidence"))]
+              (mapcat (juxt :message-id :language :language-confidence) chunk))))))
 
 (def batch-size 500)
 
@@ -643,9 +630,6 @@
                                                        :language_confidence)))
                             (honey/format)))))
 
-(defn update-metadata [message_id category cat-confidence language lang-confidence]
-  (update-metadata-on (ds) message_id category cat-confidence language lang-confidence))
-
 (defn- category-changed-on [connectable message-id]
   (jdbc/execute! connectable (honey/format {:update :metadata
                                             :set    {:expired-at nil :archived-at nil :categorized-at (epoch-seconds)}
@@ -659,7 +643,7 @@
   (category-changed-on (ds) message-id))
 
 (defn save-metadata!
-  "Write an e-mail's category and language (see update-metadata) and, when category-changed?, record
+  "Write an e-mail's category and language (see update-metadata-on) and, when category-changed?, record
    the change (see category-changed!) in one transaction: the new category alone, with the holding
    folder or trash mark of the old one still set, would let the next clean-up move the e-mail on as if
    it had kept its old category."
@@ -1109,9 +1093,7 @@
                  builder-function))
 
 (defn create-category
-  ([category] (create-category category nil nil))
-  ([category destination-folder] (create-category category destination-folder nil))
-  ([category destination-folder color] (create-category category destination-folder color nil nil))
+  ([category] (create-category category nil nil nil nil))
   ([category destination-folder color flag-color retention-days]
    (create-category category destination-folder color flag-color retention-days {}))
   ([category destination-folder color flag-color retention-days {:keys [archive-days archive-folder]}]
@@ -1385,8 +1367,6 @@
     "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers INNER JOIN metadata ON headers.message_id = metadata.message_id"
     "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers LEFT JOIN metadata ON headers.message_id = metadata.message_id"))
 
-(defn body-parts-for-options [] "SELECT * FROM bodies INNER JOIN metadata ON metadata.message_id = bodies.message_id")
-
 (defn convert-to-count [sql-result entity]
   (let [sql (first sql-result)
         ;; replace-first (not replace): a WHERE ... IN (SELECT ... FROM ...) subquery (e.g. the "From"
@@ -1398,8 +1378,7 @@
         to-format (-> sql
                       (string/replace-first #"(?is)SELECT .*? FROM" "SELECT COUNT(%s) as count FROM")
                       (string/replace #"(?is)\s+ORDER BY .*$" ""))]
-    (cond (= entity :enriched-email) (flatten [(format to-format "headers.message_id") (rest sql-result)])
-          (= entity :body-part) (flatten [(format to-format "bodies.message_id") (rest sql-result)]))))
+    (when (= entity :enriched-email) (flatten [(format to-format "headers.message_id") (rest sql-result)]))))
 
 (def key-lookup {:message-id :headers.message_id
                  :date :headers.date
@@ -1415,10 +1394,6 @@
 
 (defmulti data->sql :entity)
 
-(defmethod data->sql :body-part [_ sql-clause]
-  (let [jdbc-sql (honey/format (postwalk change-important-keys sql-clause))]
-    (flatten [(str (body-parts-for-options) " " (first jdbc-sql)) (rest jdbc-sql)])))
-
 (defmethod data->sql :enriched-email
   ([entity-clause sql-clause]
    (let [strict (:strict entity-clause)
@@ -1428,28 +1403,11 @@
    (let [strict (:strict entity-clause)]
      [(headers-for-strict-options strict)])))
 
-(defmethod data->sql :participant [_ sql-clause]
-  (let [first-part  {:select [:communications.contact-key :message-id :type :name :address] :from [:communications] :join [:contacts [:= :contacts.contact-key :communications.contact-key]]}]
-    (->> (conj first-part sql-clause)
-         honey/format)))
-
 (defn fetch-headers [entity-clause sql-clause] (jdbc/execute! (ds) (data->sql entity-clause sql-clause) builder-function-kebab))
 
 (defn fetch-metadata [message-id] (jdbc/execute-one! (ds) ["SELECT message_id, language, language_modified, language_confidence, metadata.category AS category_id, category_modified, category_confidence, categories.name AS category, connection_id FROM metadata LEFT JOIN categories ON metadata.category = categories.id WHERE metadata.message_id = ?" message-id] builder-function-kebab))
 
-(defn fetch-bodies [message-id] (jdbc/execute! (ds) ["SELECT * FROM bodies WHERE message_id = ?" message-id] builder-function-kebab))
-
-(defn fetch-participants [message-id] (jdbc/execute! (ds) ["SELECT * FROM communications LEFT JOIN contacts ON contacts.contact_key = communications.contact_key WHERE message_id = ? " message-id] builder-function-kebab))
-
 (defn db->metadata [db-metadata] (apply core.email/->Metadata ((juxt :message-id :language :language-modified :language-confidence :category :category-id :category-modified :category-confidence :connection-id) db-metadata)))
-
-(defn related-data-to-header [header]
-  (let [message-id (:message-id header)
-        metadata (db->metadata (fetch-metadata message-id))
-        bodies (map core.email/construct-body-part (fetch-bodies message-id))
-        participants (map core.email/construct-participants (fetch-participants message-id))]
-    (core.email/->EnrichedEmail header bodies participants metadata)))
-
 
 (defn fetch-metadata-for [message-ids]
   (when (seq message-ids)
@@ -1473,40 +1431,25 @@
                    builder-function-kebab)))
 
 (defn related-data-to-headers
-  "Batch variant of related-data-to-header. Loads metadata, bodies and participants for a whole page of
-   headers in three queries total (instead of three per header), then assembles the EnrichedEmails.
-   Preserves the order of the incoming headers. Pass {:with-bodies false} to skip loading body
-   content (fetch-bodies-for pulls the full MIME text of every e-mail) for consumers that only
+  "Loads metadata, bodies and participants for a whole page of headers in three queries, then assembles
+   the EnrichedEmails in the order of the incoming headers. Pass {:with-bodies false} to skip loading
+   body content (fetch-bodies-for pulls the full MIME text of every e-mail) for consumers that only
    render header-level data, like the e-mail list."
-  ([headers] (related-data-to-headers headers {:with-bodies true}))
-  ([headers {:keys [with-bodies]}]
-   (let [message-ids        (mapv :message-id headers)
-         metadata-by-id     (into {} (map (juxt :message-id identity)) (fetch-metadata-for message-ids))
-         bodies-by-id       (if with-bodies (group-by :message-id (fetch-bodies-for message-ids)) {})
-         participants-by-id (group-by :message-id (fetch-participants-for message-ids))]
-     (mapv (fn [header]
-             (let [mid (:message-id header)]
-               (core.email/->EnrichedEmail
-                header
-                (map core.email/construct-body-part (get bodies-by-id mid))
-                (map core.email/construct-participants (get participants-by-id mid))
-                (db->metadata (get metadata-by-id mid)))))
-           headers))))
+  [headers {:keys [with-bodies]}]
+  (let [message-ids        (mapv :message-id headers)
+        metadata-by-id     (into {} (map (juxt :message-id identity)) (fetch-metadata-for message-ids))
+        bodies-by-id       (if with-bodies (group-by :message-id (fetch-bodies-for message-ids)) {})
+        participants-by-id (group-by :message-id (fetch-participants-for message-ids))]
+    (mapv (fn [header]
+            (let [mid (:message-id header)]
+              (core.email/->EnrichedEmail
+               header
+               (map core.email/construct-body-part (get bodies-by-id mid))
+               (map core.email/construct-participants (get participants-by-id mid))
+               (db->metadata (get metadata-by-id mid)))))
+          headers)))
 
 (defmulti fetch-data (fn [options _] (:entity options)))
-
-(defmethod fetch-data :body-part [entity-clause sql-clause]
-  (if (nil? (:page entity-clause))
-    (let [result (jdbc/execute! (ds) (data->sql entity-clause sql-clause) builder-function-kebab)]
-      (map (fn [el] (core.email/->EnrichedBodyPart (core.email/construct-body-part el) (core.email/map->Metadata el))) result))
-    (let [limit-offset (page/page-request->limit-offset (:page entity-clause))
-          sql-clause-with-limit-offset (conj sql-clause limit-offset)
-          result (jdbc/execute! (ds) (data->sql entity-clause sql-clause-with-limit-offset) builder-function-kebab)
-          data (map (fn [el] (core.email/->EnrichedBodyPart (core.email/construct-body-part el) (core.email/map->Metadata el))) result)]
-      {:data  data
-       :size  (count data)
-       :page  (inc (quot (:offset limit-offset) (:limit limit-offset)))
-       :total (:count (jdbc/execute-one! (ds) (convert-to-count (data->sql entity-clause sql-clause) (:entity entity-clause)) builder-function-kebab))})))
 
 (defmethod fetch-data :enriched-email [entity-clause sql-clause]
   ;; :with-bodies defaults to true; only an explicit false skips body content.
@@ -1520,9 +1463,6 @@
          :size  (count data)
          :page  (inc (quot (:offset limit-offset) (:limit limit-offset)))
          :total (:count (jdbc/execute-one! (ds) (convert-to-count (data->sql entity-clause sql-clause) (:entity entity-clause)) builder-function-kebab))}))))
-
-(defmethod fetch-data :participant [entity-clause sql-clause]
-  (map core.email/map->Participant (jdbc/execute! (ds) (data->sql entity-clause sql-clause) builder-function-kebab)))
 
 (defn email-statistics-query
   "Build a portable query that counts e-mails per year of their date in zone (see year-bucket). The

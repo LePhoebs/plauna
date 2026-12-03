@@ -48,8 +48,8 @@
 
 (defn log-thread-dump!
   "Log a full thread dump at :warn. reason is a short string describing why it was taken."
-  ([] (log-thread-dump! "manual"))
-  ([reason] (t/log! :warn (str "Thread dump (" reason "):\n" (thread-dump-string)))))
+  [reason]
+  (t/log! :warn (str "Thread dump (" reason "):\n" (thread-dump-string))))
 
 (defonce ^:private watchdog (atom nil))
 

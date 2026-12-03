@@ -4,14 +4,14 @@
    without any bit; other IMAP clients only see the flag itself.")
 
 (def colors
-  "The flag colors in Apple Mail's order: [{:id :label :bits :hex}], :hex roughly the color Apple Mail shows."
-  [{:id "red"    :label "Red"    :bits #{} :hex "#ff3b30"}
-   {:id "orange" :label "Orange" :bits #{0} :hex "#ff9500"}
-   {:id "yellow" :label "Yellow" :bits #{1} :hex "#ffcc00"}
-   {:id "green"  :label "Green"  :bits #{0 1} :hex "#34c759"}
-   {:id "blue"   :label "Blue"   :bits #{2} :hex "#007aff"}
-   {:id "purple" :label "Purple" :bits #{0 2} :hex "#af52de"}
-   {:id "gray"   :label "Gray"   :bits #{1 2} :hex "#8e8e93"}])
+  "The flag colors in Apple Mail's order: [{:id :bits :hex}], :hex roughly the color Apple Mail shows."
+  [{:id "red"    :bits #{} :hex "#ff3b30"}
+   {:id "orange" :bits #{0} :hex "#ff9500"}
+   {:id "yellow" :bits #{1} :hex "#ffcc00"}
+   {:id "green"  :bits #{0 1} :hex "#34c759"}
+   {:id "blue"   :bits #{2} :hex "#007aff"}
+   {:id "purple" :bits #{0 2} :hex "#af52de"}
+   {:id "gray"   :bits #{1 2} :hex "#8e8e93"}])
 
 (def color-keywords
   "The IMAP keywords that carry the color bits, by bit number."
@@ -28,12 +28,6 @@
   (let [bits (or (:bits (first (filter #(= color (:id %)) colors))) #{})]
     [(set (map color-keywords bits))
      (set (map color-keywords (remove bits (keys color-keywords))))]))
-
-(defn color-of
-  "The flag color id that a set of IMAP keywords encodes for a flagged message."
-  [keywords]
-  (let [bits (set (keep (fn [[bit keyword]] (when (contains? keywords keyword) bit)) color-keywords))]
-    (:id (first (filter #(= bits (:bits %)) colors)))))
 
 (defn flag-change
   "What moving an e-mail from a category with flag color old-color to one with new-color (either nil

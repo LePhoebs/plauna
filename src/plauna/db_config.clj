@@ -119,8 +119,3 @@
     (when-not (and target (= target (migration-target)))
       (throw (ex-info "The saved migration target changed during the copy." {})))
     (write-config! (assoc target :migration-verified? true))))
-
-(defn mariadb-configured?
-  "True if a MariaDB host is recorded (file or env), regardless of current active DB."
-  []
-  (or (some? (migration-target)) (= :mariadb (:type (load-config)))))

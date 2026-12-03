@@ -1,6 +1,5 @@
 (ns plauna.core.email
-  (:require [clojure.math :as math]
-            [clojure.string :as s]))
+  (:require [clojure.string :as s]))
 
 (set! *warn-on-reflection* true)
 
@@ -15,8 +14,6 @@
 (defrecord Metadata [message-id language language-modified language-confidence category category-id category-modified category-confidence connection-id])
 
 (defrecord EnrichedEmail [^Header header body participants ^Metadata metadata])
-
-(defrecord EnrichedBodyPart [^Body-Part body-part ^Metadata metadata])
 
 (defn synthetic-message-id
   "A stable stand-in for a missing Message-ID header, derived from the message's date (epoch seconds),
@@ -94,19 +91,6 @@
                                 (get category-metadata :category-modified nil)
                                 (:category-confidence category-metadata)
                                 connection-id))))
-
-(defn iterate-over-all-pages [call-with-pagination fun query sql-query mutates?]
-  (let [data-with-current-page (call-with-pagination query sql-query)
-        size (:size (:page query))
-        remaining-pages (if (and size (pos? size) (:total data-with-current-page))
-                          (-> (/ (:total data-with-current-page) size)
-                              math/ceil
-                              (- (:page data-with-current-page)))
-                          0)]
-    (fun (:data data-with-current-page))
-    (if (> remaining-pages 0)
-      (recur call-with-pagination fun (if mutates? query (update-in query [:page :page] inc)) sql-query mutates?)
-      nil)))
 
 (defn attachment? [body-part] (or (= "attachment" (:content-disposition body-part)) (some? (:filename body-part))))
 

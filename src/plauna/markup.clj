@@ -81,9 +81,8 @@
   ([data] (render "admin.html" {:active-nav :system :data data}))
   ([data messages] (render "admin.html" {:messages (mapv type->toast-role messages) :active-nav :system :data data})))
 
-(defn login-page
-  ([] (login-page {}))
-  ([data] (render-file "login.html" (assoc data :lang (name i18n/*lang*)))))
+(defn login-page [data]
+  (render-file "login.html" (assoc data :lang (name i18n/*lang*))))
 
 (defn password-page [data] (render "admin-password.html" (conj {:active-nav :system} data)))
 
@@ -99,18 +98,14 @@
     (str (:name contact) " - " (:address contact))))
 
 (defn concat-contacts
-  ([key contacts]
-   (->> contacts
-        (filter (fn [contact] (= (:type contact) key)))
-        (reduce (fn [acc el]
-                  (if (empty? acc)
-                    (str acc (concat-string el))
-                    (str acc ", " (concat-string el))))
-                "")))
-  ([contacts]
-   (reduce (fn [acc el] (if (empty? acc)
-                          (str acc (:address el))
-                          (str acc ", " (:address el)))) "" contacts)))
+  [key contacts]
+  (->> contacts
+       (filter (fn [contact] (= (:type contact) key)))
+       (reduce (fn [acc el]
+                 (if (empty? acc)
+                   (str acc (concat-string el))
+                   (str acc ", " (concat-string el))))
+               "")))
 
 ;; "From" shows the From address where Plauna stored it, else the sender as before (the Sender header,
 ;; else From): e-mails saved before both were kept only have the sender.
@@ -130,8 +125,6 @@
 (add-filter! :concat-cc (partial concat-contacts :cc))
 
 (add-filter! :concat-bcc (partial concat-contacts :bcc))
-
-(add-filter! :iconize (fn [pred] (if pred "✓" "⤫")))
 
 (add-filter! :readable-message-id core-email/imap-message-id)
 
@@ -208,7 +201,7 @@
    (list-emails emails page-info options []))
   ([emails page-info options messages]
    (render "emails.html"
-           (merge {:emails (map list-row emails) :page page-info :header "Emails" :active-nav :emails
+           (merge {:emails (map list-row emails) :page page-info :active-nav :emails
                    :messages (mapv type->toast-role messages)
                    :checklist-text {:from {:search (i18n/t :list.search-senders) :truncated (i18n/t :list.truncated-from)}
                                     :subject {:search (i18n/t :list.search-subjects) :truncated (i18n/t :list.truncated-subject)}
@@ -352,8 +345,7 @@
   [group]
   (-> group
       (assoc :min-percent (percent (:min-confidence group))
-             :max-percent (percent (:max-confidence group))
-             :message-ids (str/join "\n" (map :message-id (:emails group))))
+             :max-percent (percent (:max-confidence group)))
       (update :emails (fn [emails]
                         (mapv #(assoc % :date-text (list-date (timestamp->date (:date %))) :percent (percent (:confidence %)))
                               emails)))))
@@ -376,12 +368,6 @@
   ([data messages]
    (render "model.html" (cond-> (assoc data :active-nav :model)
                           (seq messages) (assoc :messages (mapv type->toast-role messages))))))
-
-(defn languages-admin-page
-  ([language-preferences] (languages-admin-page language-preferences nil))
-  ([language-preferences messages]
-   (render "admin-languages.html" (cond-> {:language-preferences language-preferences :active-nav :model}
-                                    (seq messages) (assoc :messages (mapv type->toast-role messages))))))
 
 (defn connections-list
   ([connections] (render "admin-connections.html" {:configs connections :active-nav :accounts}))

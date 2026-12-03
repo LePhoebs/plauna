@@ -1,5 +1,3 @@
-/*@config "../js/tailwind.config.js";*/
-
 @import "tailwindcss";
 @source not "../js/vendor";
 /* Plauna's own themes (docs/redesign.org): neutral surfaces with a slight red tint, the burgundy of

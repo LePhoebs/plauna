@@ -265,8 +265,6 @@
         writeSelection(filter, '', []);
         state.reset = false;
         for (const box of state.boxes.values()) box.checked = box.defaultChecked;
-      } else if (filter === 'metadata') {
-        form.elements.filter.value = 'all';
       } else if (filter === 'date') {
         form.elements['date-from'].value = '';
         form.elements['date-to'].value = '';

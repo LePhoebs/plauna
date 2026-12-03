@@ -7,9 +7,8 @@
    [clojure.java.io :refer [input-stream copy]]
    [clojure.core.async :refer [chan sub] :as async]
    [taoensso.telemere :as t])
-  (:gen-class)
   (:import
-   (java.io InputStream Reader)
+   (java.io InputStream)
    (org.apache.james.mime4j.stream MimeConfig$Builder Field)
    (org.apache.james.mime4j.message MessageImpl MultipartImpl DefaultMessageBuilder BodyPart)
    (org.apache.james.mime4j.dom Message Header TextBody BinaryBody Multipart)
@@ -56,9 +55,6 @@
   ;; (UTF-8 when valid, else Windows-1252; see core-email/decode-text). Fall back to empty on any failure.
   (try (core-email/decode-text (stream->bytes (.getInputStream body)) nil)
        (catch Exception e (t/log! {:level :error :error e} (.getMessage e)) "")))
-
-(defn reader->string [^Reader reader]
-  (with-open [r reader] (slurp r)))
 
 (defmulti parse-body-content (fn [body] (type body)))
 

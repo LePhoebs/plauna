@@ -77,34 +77,19 @@
       (do (.createNewFile file)
           file))))
 
-(def ^:private model-file-suffixes
-  ;; Model files are 'train-<language>.bin' (legacy Naive Bayes) or 'train-<language>-<model>.bin'.
-  #{"naive-bayes" "maxent" "maxent-qn"})
-
 (defn file-language
-  "The language code encoded in a training or model file name ('train-<language>.train',
-   'train-<language>.bin', 'train-<language>-<model>.bin'), or nil for any other file. Language codes
-   are usually three letters (ISO 639-3) but the detector's own tags such as zh-cn survive too, so the
-   code is read up to the suffix instead of by a fixed width."
+  "The language code encoded in a training file name ('train-<language>.train'), or nil for any other
+   file. Language codes are usually three letters (ISO 639-3) but the detector's own tags such as zh-cn
+   survive too, so the code is read up to the suffix instead of by a fixed width."
   [^String file-name]
-  (when-let [[_ stem] (re-matches #"train-(.+)\.(?:train|bin)" file-name)]
-    (if-let [model (some #(when (string/ends-with? stem (str "-" %)) %) model-file-suffixes)]
-      (subs stem 0 (- (count stem) (inc (count model))))
-      stem)))
+  (second (re-matches #"train-(.+)\.train" file-name)))
 
-(defn files-with-type [type]
-  (let [type-string (type {:model ".bin" :train ".train"})]
-    (->> (.listFiles (clojure.java.io/file (file-dir)))
-         (filter #(and (.isFile ^File %)
-                       (.endsWith (.getName ^File %) type-string)
-                       (.startsWith (.getName ^File %) "train-")))
-         (keep (fn [^File f]
-                 (when-let [language (file-language (.getName f))]
-                   {:file f :language language}))))))
-
-(defn training-files [] (files-with-type :train))
-
-(defn model-files [] (files-with-type :model))
+(defn training-files []
+  (->> (.listFiles (io/file (file-dir)))
+       (filter #(.isFile ^File %))
+       (keep (fn [^File f]
+               (when-let [language (file-language (.getName f))]
+                 {:file f :language language})))))
 
 (defn- model-file-for-write [^String language model]
   (io/file (file-dir) (str "train-" (checked-language language) "-" model ".bin")))
@@ -156,10 +141,7 @@
         (finally
           (Files/deleteIfExists temp-path)))))))
 
-(defn delete-files-with-type [type]
-  (case type
-    :model (doseq [file (model-files)] (io/delete-file (:file file)))
-    :train (doseq [file (training-files)] (io/delete-file (:file file)))))
+(defn delete-training-files [] (doseq [file (training-files)] (io/delete-file (:file file))))
 
 (defn write-to-training-file
   [language data]

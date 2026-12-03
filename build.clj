@@ -28,7 +28,6 @@
   (b/uber {:class-dir class-dir
            :uber-file uber-file-name
            :basis     @basis
-           :java-opts ["-Dclojure.compiler.direct-linking=true" ]
            :main      'plauna.entry})                ; here we specify the entry point for uberjar
   
   (println (format "Uber file created: \"%s\"" uber-file-name)))

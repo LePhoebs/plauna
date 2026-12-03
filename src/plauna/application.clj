@@ -408,14 +408,13 @@
   "How many e-mails each suggestion method finds for the category (see suggestion->where), as
    {\"sender\" n \"domain\" n \"model\" n}, with min-percent for the model method. methods limits it
    to some of them (each count is a query over the whole mailbox)."
-  ([context category-id min-percent] (suggestion-counts context category-id min-percent suggestion-method-order))
-  ([context category-id min-percent methods]
-   (let [db (:db context)]
-     (into {} (for [method suggestion-method-order
-                    :when (some #{method} methods)]
-                [method (count-emails db (suggestion->where (suggestion-parameters {:suggest-category (str category-id)
-                                                                                    :suggest-by method
-                                                                                    :suggest-min (str min-percent)})))])))))
+  [context category-id min-percent methods]
+  (let [db (:db context)]
+    (into {} (for [method suggestion-method-order
+                   :when (some #{method} methods)]
+               [method (count-emails db (suggestion->where (suggestion-parameters {:suggest-category (str category-id)
+                                                                                   :suggest-by method
+                                                                                   :suggest-min (str min-percent)})))]))))
 
 (defn category-email-count
   "How many e-mails have the category."
@@ -854,7 +853,6 @@
                   :first-index (if (pos? (long (or (:total result) 0))) (inc (* (dec (long (or (:page result) 1))) (long (:size page-req)))) 0)
                   :last-index (min (long (or (:total result) 0)) (* (long (or (:page result) 1)) (long (:size page-req))))
                   ;; The header filters show only after "Filter" was pressed - or while one is active.
-                  :column-filter-active? column-filter-active?
                   :show-column-filters? show-column-filters?
                   :search-text (:search-text parameters)
                   :subject-values (:include subject-selection)
@@ -887,7 +885,6 @@
                   :date-chip-to (if (str/blank? (:date-to parameters)) "…" (:date-to parameters))
                   :search-active? search-active?
                   :date-active? date-active?
-                  :metadata-active? metadata-active?
                   :any-filter-active? (boolean (or search-active? date-active? metadata-active? batch-active? suggestion-active?
                                                    subject-active? from-active? to-active? category-active?))}
        :optional {:categories cat-list}})))
@@ -1134,8 +1131,6 @@
   "Make running folder parses and moves stop at the next e-mail; new ones end at once."
   []
   (reset! bulk-work-stopped true))
-
-(defn bulk-work-stopped? [] @bulk-work-stopped)
 
 (defn- claim-message!
   "True when message-id was not being processed yet and is now claimed by the caller."

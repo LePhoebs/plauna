@@ -41,7 +41,6 @@
                                                (track-event-worker
                                                 :enrichment-event-loop
                                                 #(analysis/enrichment-event-loop @messaging/main-publisher @messaging/main-chan)))
-                     ;:client-event-loop (fn [] (client/client-event-loop @messaging/main-publisher))
                      :database-event-loop (fn []
                                             (track-event-worker
                                              :database-event-loop

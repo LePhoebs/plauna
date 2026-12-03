@@ -1,7 +1,6 @@
 (ns plauna.server
   (:require [cheshire.core :refer [generate-string parse-string]]
             [clojure.core.async :as async]
-            [clojure.data :as cd]
             [clojure.java.io :as io]
             [clojure.string :as st]
             [compojure.core :as comp]
@@ -31,8 +30,7 @@
             [ring.middleware.session :refer [wrap-session]]
             [ring.middleware.session.cookie :refer [cookie-store]]
             [ring.util.codec :refer [base64-decode]]
-            [ring.util.response :refer [response redirect]]
-            [selmer.parser :as selmer]
+            [ring.util.response :refer [redirect]]
             [taoensso.telemere :as t])
   (:import [java.net ServerSocket]
            [java.time Duration Instant LocalTime ZonedDateTime ZoneId]
@@ -425,7 +423,7 @@
 (def ^:private training-page-size 200)
 
 (defn write-all-categorized-emails-to-training-files []
-  (files/delete-files-with-type :train)
+  (files/delete-training-files)
   (let [languages (languages-to-use-in-training)]
     (report-training-progress! {:phase :collecting :emails-written 0 :tokens-computed 0
                                 :emails-total (categorized-email-count languages)
@@ -964,8 +962,6 @@
                     (if before-today? today (at-day (.plusDays date 1))))]
     (max 0 (.toMillis (Duration/between (.toInstant now) (.toInstant next-time))))))
 
-(declare schedule-next-daily-training!)
-
 (defn- schedule-next-daily-training!
   [^ScheduledExecutorService executor catch-up-missed?]
   (let [^ZoneId zone (p/zone-id)
@@ -1002,39 +998,20 @@
 (defn start-training-scheduler!
   "Schedule model training at the configured local wall-clock time. A persisted successful-run
    timestamp makes a missed run catch up after restart. Calling this repeatedly is idempotent."
-  ([]
-   (locking training-scheduler
-     (if-let [^ScheduledExecutorService existing @training-scheduler]
-       existing
-       (let [^ScheduledExecutorService executor
-             (Executors/newSingleThreadScheduledExecutor (training-thread-factory))]
-         (try
-           (reset! training-scheduler executor)
-           (schedule-next-daily-training! executor true)
-           executor
-           (catch Throwable e
-             (reset! training-scheduler nil)
-             (.shutdownNow executor)
-             (throw e)))))))
-  ;; Deterministic interval form retained for tests and diagnostics.
-  ([initial-delay interval ^TimeUnit time-unit]
-   (locking training-scheduler
-     (if-let [^ScheduledExecutorService existing @training-scheduler]
-       existing
-       (let [^ScheduledExecutorService executor
-             (Executors/newSingleThreadScheduledExecutor (training-thread-factory))]
-         (try
-           (.scheduleWithFixedDelay executor
-                                    ^Runnable (fn [] (run-automatic-training!))
-                                    (long initial-delay)
-                                    (long interval)
-                                    time-unit)
-           (reset! training-scheduler executor)
-           (t/log! :info ["Scheduled automatic model training every" interval time-unit])
-           executor
-           (catch Throwable e
-             (.shutdownNow executor)
-             (throw e))))))))
+  []
+  (locking training-scheduler
+    (if-let [^ScheduledExecutorService existing @training-scheduler]
+      existing
+      (let [^ScheduledExecutorService executor
+            (Executors/newSingleThreadScheduledExecutor (training-thread-factory))]
+        (try
+          (reset! training-scheduler executor)
+          (schedule-next-daily-training! executor true)
+          executor
+          (catch Throwable e
+            (reset! training-scheduler nil)
+            (.shutdownNow executor)
+            (throw e)))))))
 
 (defn stop-training-scheduler! []
   (locking training-scheduler
@@ -1740,11 +1717,6 @@
                  (when (pos? failed) (str " " failed " could not be moved (see the logs)."))
                  (when (pos? uncategorized) (str " " uncategorized " e-mail(s) without a category were left in place.")))})
 
-(defn batch-move-summary-message
-  "Toast for a finished 'move batch to category folders' job."
-  [{:keys [folder] :as summary}]
-  (move-summary-message (str "the " folder " batch") summary))
-
 (defn- start-move-job!
   "Run move-fn (context progress-fn -> summary) on a background thread under job-key in batch-moves,
    publishing progress and a toast on completion. Returns false when that job is already running."
@@ -1978,8 +1950,8 @@
 (defn- enter-maintenance!
   "Pause everything that writes to SQLite, then confirm that nothing does any more:
    - no new work: state-changing requests and the OAuth callback are refused (wrap-maintenance), the
-     connection retries skip (plauna.entry checks in-maintenance?), training and clean-up are no longer
-     scheduled, the IMAP monitors and their health checks are stopped;
+     connection retries skip (plauna.entry runs them through call-while-running!), training and
+     clean-up are no longer scheduled, the IMAP monitors and their health checks are stopped;
    - running work ends: folder parses, retries and moves stop at their next e-mail (app/stop-bulk-work!),
      and everything listed by running-writers is awaited (await-no-writers!);
    - a barrier is sent through the event bus (messaging/barrier!): it is confirmed only after every
@@ -2297,27 +2269,14 @@
    (comp/GET "/admin/languages" {} (redirect "/model#languages" 301))
 
    (comp/GET "/admin/preferences" {}
-     (let [language-datection-threshold (p/language-detection-threshold)
-           categorization-threshold (p/categorization-threshold)
-           client-health-check-interval (p/client-health-check-interval)
-           category-folder-scan-interval (p/category-folder-scan-interval)
-           automatic-training-time (p/automatic-training-time)
-           time-zone (p/time-zone)
-           categorization-model (p/categorization-model)
-           log-level (p/log-level)]
-       (success-html-with-body
-        (result-with-messages
-         (markup/preferences-page
-          {:language-detection-threshold language-datection-threshold
-           :categorization-threshold categorization-threshold
-           :log-level log-level
-           :client-health-check-interval client-health-check-interval
-           :category-folder-scan-interval category-folder-scan-interval
-           :automatic-training-time automatic-training-time
-           :time-zone time-zone
-           :categorization-model categorization-model
-           :categorization-model-options analysis/supported-categorization-models})
-         global-messages))))
+     (success-html-with-body
+      (result-with-messages
+       (markup/preferences-page
+        {:log-level (p/log-level)
+         :client-health-check-interval (p/client-health-check-interval)
+         :category-folder-scan-interval (p/category-folder-scan-interval)
+         :time-zone (p/time-zone)})
+       global-messages)))
 
    (comp/POST "/admin/preferences" request
      (let [prefs (dissoc (:params request) :redirect-url)
@@ -2445,13 +2404,6 @@
      (analysis/clear-reference-cache!)
      (redirect "/categories" 303))
 
-   (comp/POST "/admin/database" {}
-     (files/check-and-create-database-file)
-     (db/create-db)
-     {:status  301
-      :headers {"Location" "/admin"}
-      :body    (markup/administration {:repl (get-status-repl-server)})})
-
    (comp/GET "/statistics" {}
      (success-html-with-body
       (markup/statistics-overall (db/yearly-email-stats (p/zone-id))
@@ -2464,25 +2416,6 @@
      ;; change, so no "Batch Update" click is needed). A missing IMAP message returns 404 and lets the
      ;; UI offer a metadata-only update; other move failures remain non-overridable.
      (recategorize-email-response context (:params request)))
-
-   (comp/POST "/metadata/language" request
-     ;; Update a single email's detected language immediately (the language field calls this on change).
-     ;; A blank value is treated as nil (clearing the language) to match the old batch-update behaviour
-     ;; and avoid leaving an empty string that confuses enriched-only filters.
-     (let [{:keys [message-id language]} (:params request)
-           lang (when (seq language) language)]
-       (cond
-         ;; The language becomes part of training and model file names.
-         (and (some? lang) (not= "n/a" lang) (not (files/valid-language-code? lang)))
-         {:status 400 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "invalid-language"}
-
-         (and (seq message-id) (db/email-exists? message-id))
-         (do (db/update-metadata-language message-id lang 1.0)
-             {:status 204})
-         ;; metadata.message_id references headers: without the e-mail the insert would fail with a
-         ;; constraint violation and a 500.
-         :else
-         {:status 404 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "email-not-found"})))
 
    (comp/POST "/metadata" request
      ;; The n/a category is submitted as a blank string; only enter the move branch for a real

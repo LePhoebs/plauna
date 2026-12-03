@@ -7,10 +7,6 @@
 
 (def main-publisher (ref (pub @main-chan :type)))
 
-(defn restart-main-chan [] (dosync (alter main-chan (fn [old-chan] (close! old-chan)))
-                                   (alter main-chan (fn [_] (chan 1000)))
-                                   (alter main-publisher (fn [_] (pub @main-chan :type)))))
-
 (defn stop! []
   (close! @main-chan))
 (def limiter-limit (ref 300))
@@ -81,6 +77,3 @@
         (or (nil? answers) (some nil? answers)) {:ok false :timeout true}
         :else (let [failed (vec (distinct (mapcat :failed answers)))]
                 (if (seq failed) {:ok false :failed failed} {:ok true}))))))
-
-(comment
-  (restart-main-chan))

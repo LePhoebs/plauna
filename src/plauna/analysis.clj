@@ -63,7 +63,6 @@
    {:id "maxent-qn" :name "Maximum Entropy (MaxEnt, L-BFGS - faster training)"}])
 
 (defn categorization-algorithm
-  (^String [] (categorization-algorithm (p/categorization-model)))
   (^String [model]
    (case (p/canonical-categorization-model model)
      "maxent" GISTrainer/MAXENT_VALUE
@@ -163,20 +162,19 @@
 (defn classification-feature-groups
   "Build the exact same namespaced features for training and prediction. Keeping sender address,
    domain, subject and body in separate namespaces prevents an identical word from being treated as
-   the same signal everywhere. cleaned-body, when given, is the result of body-text for this e-mail."
-  ([email] (classification-feature-groups email (body-text email)))
-  ([email cleaned-body]
-   (let [address-features (fn [prefix addresses]
-                            (concat (map #(str prefix "-address:" %) addresses)
-                                    (keep #(when-let [domain (sender-domain %)] (str prefix "-domain:" domain)) addresses)))
-         subject (get-in email [:header :subject])]
-     ;; sender: the envelope sender - the Sender header, else From - as Plauna has always stored it.
-     ;; from: the From address, stored since the sender was split in two. E-mails saved before that
-     ;; simply lack the from features; what the model learned from the sender features still applies.
-     {:sender (concat (address-features "sender" (participant-addresses email #{:sender "sender" ":sender"}))
-                      (address-features "from" (participant-addresses email #{:from "from" ":from"})))
-      :subject (map #(str "subject:" %) (normalized-words subject))
-      :body (map #(str "body:" %) (take max-body-features (normalized-words cleaned-body)))})))
+   the same signal everywhere. cleaned-body is the result of body-text for this e-mail."
+  [email cleaned-body]
+  (let [address-features (fn [prefix addresses]
+                           (concat (map #(str prefix "-address:" %) addresses)
+                                   (keep #(when-let [domain (sender-domain %)] (str prefix "-domain:" domain)) addresses)))
+        subject (get-in email [:header :subject])]
+    ;; sender: the envelope sender - the Sender header, else From - as Plauna has always stored it.
+    ;; from: the From address, stored since the sender was split in two. E-mails saved before that
+    ;; simply lack the from features; what the model learned from the sender features still applies.
+    {:sender (concat (address-features "sender" (participant-addresses email #{:sender "sender" ":sender"}))
+                     (address-features "from" (participant-addresses email #{:from "from" ":from"})))
+     :subject (map #(str "subject:" %) (normalized-words subject))
+     :body (map #(str "body:" %) (take max-body-features (normalized-words cleaned-body)))}))
 
 (defn classification-tokens
   ([email] (classification-tokens email (body-text email)))
@@ -242,7 +240,6 @@
 
 (defn training-parameters
   "threads (optional) lets the GIS and L-BFGS trainers compute each iteration on several cores."
-  ([] (training-parameters (p/categorization-model)))
   ([model] (training-parameters model 1))
   ([model threads]
    (doto (new TrainingParameters)
@@ -250,10 +247,6 @@
      (.put TrainingParameters/CUTOFF_PARAM 0)
      (.put TrainingParameters/THREADS_PARAM (int (max 1 threads)))
      (.put TrainingParameters/ALGORITHM_PARAM (categorization-algorithm model)))))
-
-(comment NaiveBayesTrainer/NAIVE_BAYES_VALUE
-         GISTrainer/MAXENT_VALUE
-         "")
 
 (defn serialize-and-write-model! [^DoccatModel model ^OutputStream os]
   (when (some? model) (.serialize model os)))
@@ -278,8 +271,6 @@
   "The equivalent of DocumentCategorizerME/train that also reports iteration progress: OpenNLP only
    accepts a progress monitor through TrainingConfiguration, which the convenience method does not
    expose, so the trainer is assembled here from the same parts."
-  (^DoccatModel [^String language ^File file model progress-fn]
-   (train-model language file model progress-fn 1))
   (^DoccatModel [^String language ^File file model progress-fn threads]
   (let [parameters (training-parameters model threads)
         ;; Labels are category ids (format-training-lines): say so in the model, so they are never
@@ -315,7 +306,6 @@
    language advances and once more with :done? true when it finishes. A language whose training fails
    does not abort the others: its entry carries :error instead of :model. The result preserves the
    order of training-files."
-  ([training-files] (train-data training-files (p/categorization-model)))
   ([training-files model] (train-data training-files model (fn [_] nil)))
   ([training-files model progress-fn]
    (let [threads (max 1 (quot (available-processors) (max 1 (count training-files))))
@@ -433,9 +423,6 @@
            vec))
     []))
 
-(defn categorize [text ^File model-file]
-  (categorize-tokens (when-not (st/blank? text) (st/split text #"\s+")) model-file))
-
 (defn normalize-body-part [body-part]
   (when (some? body-part)
     (normalize (tt/clean-text-content (:content body-part) (core-email/text-content-type body-part)))))
@@ -482,54 +469,52 @@
   "Resolve a model label to its category row, or nil when it names no existing category. With the
    model's label-format (see model-label-format) a label is ONLY an id or ONLY a name: guessing would
    resolve the legacy name \"7\" to the category with id 7, or a deleted category's id to a category
-   that happens to be named like that number. Without a format (old callers) the id is tried first."
-  ([label] (label->category label nil))
-  ([label label-format]
-   (when (some? label)
-     (case label-format
-       :ids (some->> (parse-long (str label)) (get (categories-by-id)))
-       :names (get (categories-by-name) (str label))
-       ;; Unknown format (an old train-<language>.bin): a label that is a number may be an id or a name -
-       ;; and the category it meant may be deleted while the other reading still exists. Nothing tells
-       ;; them apart, so it stays unresolved (the e-mail uncategorized) until the next training writes
-       ;; a model whose format is known. Only a label that is no number is certainly a name.
-       (when-not (parse-long (str label))
-         (get (categories-by-name) (str label)))))))
+   that happens to be named like that number. Without a known format (an old model) only a label that
+   is no number resolves, as a name."
+  [label label-format]
+  (when (some? label)
+    (case label-format
+      :ids (some->> (parse-long (str label)) (get (categories-by-id)))
+      :names (get (categories-by-name) (str label))
+      ;; Unknown format (an old train-<language>.bin): a label that is a number may be an id or a name -
+      ;; and the category it meant may be deleted while the other reading still exists. Nothing tells
+      ;; them apart, so it stays unresolved (the e-mail uncategorized) until the next training writes
+      ;; a model whose format is known. Only a label that is no number is certainly a name.
+      (when-not (parse-long (str label))
+        (get (categories-by-name) (str label))))))
 
 (defn category-for-email
-  "The model's category for the e-mail in the given language, or nil. cleaned-body (optional) is the
-   result of body-text for this e-mail, so the caller's language detection and the feature extraction
+  "The model's category for the e-mail in the given language, or nil. cleaned-body is the result of
+   body-text for this e-mail, so the caller's language detection and the feature extraction
    share one HTML cleaning pass."
-  ([email language-code] (category-for-email email language-code (body-text email)))
-  ([email language-code cleaned-body]
-   (when (and (some? email) (some? language-code))
-     (when (some #(= language-code %) (activated-languages))
-       (let [model-file (files/model-file language-code (p/categorization-model))
-             tokens (classification-tokens-for-model email language-code model-file cleaned-body)
-             label-format (model-label-format model-file)]
-         (assoc (categorize-tokens tokens model-file
-                                   ;; A database hiccup must not make every label unusable: then all compete, as before.
-                                   (fn [label] (try (some? (label->category label label-format)) (catch Exception _ true))))
-                :label-format label-format))))))
+  [email language-code cleaned-body]
+  (when (and (some? email) (some? language-code))
+    (when (some #(= language-code %) (activated-languages))
+      (let [model-file (files/model-file language-code (p/categorization-model))
+            tokens (classification-tokens-for-model email language-code model-file cleaned-body)
+            label-format (model-label-format model-file)]
+        (assoc (categorize-tokens tokens model-file
+                                  ;; A database hiccup must not make every label unusable: then all compete, as before.
+                                  (fn [label] (try (some? (label->category label label-format)) (catch Exception _ true))))
+               :label-format label-format)))))
 
 (defn category-scores-for-email
   "The model's probability for each existing category of the e-mail in the given language, most
    likely first, as [{:id :name :color :confidence}] - regardless of the categorization threshold.
    nil when there is no prediction: no or a non-activated language, or no model yet. Labels of
    deleted categories are left out."
-  ([email language-code] (category-scores-for-email email language-code (body-text email)))
-  ([email language-code cleaned-body]
-   (when (and (some? email) (some? language-code)
-              (some #(= language-code %) (activated-languages)))
-     (let [model-file (files/model-file language-code (p/categorization-model))]
-       (when (.exists ^File model-file)
-         (let [tokens (classification-tokens-for-model email language-code model-file cleaned-body)
-               label-format (model-label-format model-file)]
-           (into []
-                 (keep (fn [{:keys [name confidence]}]
-                         (when-let [category (label->category name label-format)]
-                           (assoc (select-keys category [:id :name :color]) :confidence confidence))))
-                 (category-scores-for-tokens tokens model-file))))))))
+  [email language-code]
+  (when (and (some? email) (some? language-code)
+             (some #(= language-code %) (activated-languages)))
+    (let [model-file (files/model-file language-code (p/categorization-model))]
+      (when (.exists ^File model-file)
+        (let [tokens (classification-tokens-for-model email language-code model-file (body-text email))
+              label-format (model-label-format model-file)]
+          (into []
+                (keep (fn [{:keys [name confidence]}]
+                        (when-let [category (label->category name label-format)]
+                          (assoc (select-keys category [:id :name :color]) :confidence confidence))))
+                (category-scores-for-tokens tokens model-file)))))))
 
 (defn category-scores-for-tokens-text
   "The model's probability for each existing category, as [{:id :confidence}], for an e-mail of the

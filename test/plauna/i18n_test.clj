@@ -25,9 +25,9 @@
     (is (empty? (set/difference used en)) "Templates use texts that do not exist")))
 
 (deftest texts-are-filled-in-and-fall-back-to-english
-  (is (= "Review e-mails (3)" (i18n/t :suggest.review [3])))
+  (is (= "3 e-mails selected" (i18n/t :list.selected-many [3])))
   (binding [i18n/*lang* :de]
-    (is (= "E-Mails ansehen (3)" (i18n/t :suggest.review [3])))
+    (is (= "3 E-Mails ausgewählt" (i18n/t :list.selected-many [3])))
     (is (= "no.such.text" (i18n/t :no.such.text)) "An unknown key shows itself")))
 
 (deftest the-browser-decides-the-language-unless-it-is-fixed
@@ -43,4 +43,4 @@
 (deftest the-template-tag-escapes-its-arguments
   (is (= "Suggested for &lt;b&gt;X&lt;/b&gt; (same sender)"
          (selmer/render "{% t list.suggested-sender category.name %}" {:category {:name "<b>X</b>"}})))
-  (is (= "Review e-mails (5)" (selmer/render "{% t suggest.review \"5\" %}" {}))))
+  (is (= "5 e-mails selected" (selmer/render "{% t list.selected-many \"5\" %}" {}))))

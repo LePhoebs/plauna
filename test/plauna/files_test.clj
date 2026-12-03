@@ -121,16 +121,13 @@
     (let [config-file (files/parse-config-from-cli-arguments ["--server-port" "4000" "--data-folder" "/var/test2"])]
       (is (and (= 4000 (-> config-file :server :port)) (= "/var/test2" (:data-folder config-file)))))))
 
-(deftest training-and-model-file-names-round-trip-any-language-code
+(deftest training-file-names-round-trip-any-language-code
   (is (= "eng" (files/file-language "train-eng.train")))
-  (is (= "eng" (files/file-language "train-eng.bin")))
-  (is (= "eng" (files/file-language "train-eng-maxent.bin")))
-  (is (= "eng" (files/file-language "train-eng-maxent-qn.bin")))
-  (is (= "zh-cn" (files/file-language "train-zh-cn.train")))
-  (is (= "zh-cn" (files/file-language "train-zh-cn-naive-bayes.bin")))
-  (is (nil? (files/file-language "something-else.bin")))
-  (is (nil? (files/file-language ".train-eng-maxent.bin-123.tmp")))
-  "The language is read up to the model suffix, not as a fixed three characters")
+  (is (= "zh-cn" (files/file-language "train-zh-cn.train"))
+      "The language is read up to the suffix, not as a fixed three characters")
+  (is (nil? (files/file-language "train-eng-maxent.bin")) "Model files are no training files")
+  (is (nil? (files/file-language "something-else.train")))
+  (is (nil? (files/file-language ".train-eng.train-123.tmp"))))
 
 (deftest mbox-bytes-reach-the-parser-unchanged
   ;; A Latin-1 body byte (0xE4, ä) must not be replaced by U+FFFD before the MIME parser applies the

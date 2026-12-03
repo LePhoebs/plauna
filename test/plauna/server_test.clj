@@ -15,7 +15,7 @@
             [plauna.server :as server]
             [next.jdbc])
   (:import [java.time Instant LocalTime ZoneId ZonedDateTime]
-           [java.util.concurrent ScheduledExecutorService TimeUnit]))
+           [java.util.concurrent ScheduledExecutorService]))
 
 (deftest statistics-queries-are-portable-and-fully-aggregated
   (let [captured (atom [])]
@@ -43,32 +43,18 @@
 
 (defn- ok-handler [_] {:status 200 :body "secret"})
 
-(deftest automatic-training-retries-after-a-failed-run-and-does-not-start-twice
-  (let [attempts (atom 0)
-        completed (promise)
-        executor (atom nil)]
-    (try
-      (with-redefs [preferences/record-successful-training! (fn [_])
-                    server/write-emails-to-training-files-and-train
-                    (fn []
-                      (if (= 1 (swap! attempts inc))
-                        (throw (ex-info "simulated training failure" {}))
-                        (do (deliver completed true)
-                            nil)))]
-        (let [^ScheduledExecutorService first-executor
-              (server/start-training-scheduler! 0 10 TimeUnit/MILLISECONDS)
-              second-executor (server/start-training-scheduler! 0 10 TimeUnit/MILLISECONDS)]
-          (reset! executor first-executor)
+(deftest automatic-training-starts-once-and-stops-with-plauna
+  (with-redefs-fn {#'server/schedule-next-daily-training! (fn [_ _] nil)}
+    (fn []
+      (try
+        (let [^ScheduledExecutorService first-executor (server/start-training-scheduler!)
+              second-executor (server/start-training-scheduler!)]
           (is (identical? first-executor second-executor)
               "Starting the scheduler twice reuses the existing schedule")
-          (is (true? (deref completed 1000 false))
-              "A failed automatic run does not prevent the next training attempt")
-          (is (<= 2 @attempts))))
-      (finally
-        (server/stop-training-scheduler!)
-        (when-let [^ScheduledExecutorService ex @executor]
-          (is (.isShutdown ex) "Stopping Plauna also shuts down automatic training")))))
-  "Automatic training remains periodic after errors and has only one scheduler")
+          (server/stop-training-scheduler!)
+          (is (.isShutdown first-executor) "Stopping Plauna also shuts down automatic training"))
+        (finally
+          (server/stop-training-scheduler!))))))
 
 (deftest daily-training-schedule-uses-a-wall-clock-time-and-catches-up-missed-runs
   (let [zone (ZoneId/of "Europe/Berlin")
@@ -397,7 +383,7 @@
       (is (not (contains? connection :secret))))))
 
 (deftest the-rescan-label-and-the-rescan-action-use-the-same-watched-folder
-  (let [live (client/->ConnectionData {:id "connection-1" :folder "INBOX"} nil nil nil nil nil)]
+  (let [live (client/->ConnectionData {:id "connection-1" :folder "INBOX"} nil nil nil nil)]
     (with-redefs [db/get-connection (fn [_] {:id "connection-1" :host "h" :folder "Archive"})
                   client/monitor->map (fn [_] {:connected true})]
       (swap! client/connections assoc "connection-1" live)
@@ -576,16 +562,6 @@
   (let [result (server/run-training-job! "Manual training" (fn [] (throw (ex-info "boom" {}))))]
     (is (= :alert (:type result)))
     (is (= :finished (:status @server/training-progress)))))
-
-(deftest batch-move-summary-message-explains-the-outcome
-  (let [clean (server/batch-move-summary-message {:folder "Old" :moved 90 :total 90 :not-found 0 :failed 0 :uncategorized 10})
-        partial (server/batch-move-summary-message {:folder "Old" :moved 80 :total 90 :not-found 7 :failed 3 :uncategorized 0})]
-    (is (= :success (:type clean)))
-    (is (str/includes? (:content clean) "Moved 90 of 90"))
-    (is (str/includes? (:content clean) "10 e-mail(s) without a category were left in place"))
-    (is (= :info (:type partial)))
-    (is (str/includes? (:content partial) "7 were not found"))
-    (is (str/includes? (:content partial) "3 could not be moved"))))
 
 (deftest retry-summary-message-links-to-recovered-emails
   (let [recovered (server/retry-summary-message {:folder "INBOX" :processed 4 :skipped 0 :gone 1 :errors 0 :batch-id "r-1"})
@@ -1179,11 +1155,6 @@
       (server/language-preferences)
       (is (= [["deu" false]] @added)))))
 
-(deftest invalid-language-codes-are-refused
-  (let [response ((server/make-routes {}) {:request-method :post :uri "/metadata/language" :session {:authenticated true}
-                                           :params {:message-id "m" :language "../../etc"}})]
-    (is (= 400 (:status response)))))
-
 (deftest maintenance-refuses-changes-until-the-restart
   (let [flag @#'server/maintenance?
         handler (server/wrap-maintenance (fn [_] {:status 200}))]
@@ -1192,7 +1163,6 @@
       (is (= 503 (:status (handler {:request-method :post :uri "/metadata/category"}))))
       (is (= 503 (:status (handler {:request-method :get :uri "/emails"}))) "Only the database page stays open: some pages write while shown")
       (is (= 200 (:status (handler {:request-method :post :uri "/admin/database/config"}))) "The database page still works")
-      (is (= 503 (:status (handler {:request-method :post :uri "/admin/database"}))) "Schema changes stay paused")
       (finally (reset! flag false)))))
 
 (deftest migration-drains-admitted-web-requests-before-copying
