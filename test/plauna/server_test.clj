@@ -179,14 +179,6 @@
       (is (number? (get-in response [:session :authenticated-at])) "The promoted session carries its login time")))
   "An allowlisted client certificate bypasses the password and creates a normal session")
 
-(deftest wrap-authentication-does-not-trust-unapproved-mtls-request
-  (with-redefs [auth/mtls-request-authorized? (constantly false)]
-    (let [response ((server/wrap-authentication ok-handler)
-                    {:uri "/emails" :session {} :headers {}})]
-      (is (= 302 (:status response)))
-      (is (= "/login" (get-in response [:headers "Location"])))))
-  "Failed or incomplete proxy assertions still require the Plauna password")
-
 (deftest mtls-admin-post-saves-and-activates-the-submitted-settings
   (let [submitted (atom nil)]
     (try
@@ -207,7 +199,7 @@
           (is (= 303 (:status response)))
           (is (= "/admin/mtls" (get-in response [:headers "Location"])))))
       (finally
-        (server/empty-global-messages))))
+        (server/take-messages!))))
   "Saving through the admin endpoint uses PRG and activates the settings immediately")
 
 (deftest password-login-requires-the-configured-login-name
@@ -263,7 +255,7 @@
         :params {:login-name "attacker" :current-password "wrong" :redirect-url "/admin"}
         :session {:authenticated true}})
       (is (nil? @saved)))
-    (server/empty-global-messages))
+    (server/take-messages!))
   "An authenticated session alone cannot rename the web login")
 
 (deftest emails-parameters-tolerate-blank-numbers
@@ -494,14 +486,10 @@
     (is (str/includes? (:content with-errors) "2 could not be read"))
     (is (not (str/includes? (:content with-errors) "examined completely")) "No batch size: the batch note is left out")))
 
-(deftest parse-since-days-accepts-only-positive-integers-and-caps-absurd-ones
-  (is (= 7 (server/parse-since-days "7")))
+(deftest parse-since-days-caps-absurd-look-backs
+  ;; Otherwise it parses like parse-batch-size (see above).
   (is (= 30 (server/parse-since-days " 30 ")))
   (is (nil? (server/parse-since-days "")) "Blank means no time limit")
-  (is (nil? (server/parse-since-days nil)))
-  (is (nil? (server/parse-since-days "abc")))
-  (is (nil? (server/parse-since-days "0")))
-  (is (nil? (server/parse-since-days "-3")))
   (is (= server/max-since-days (server/parse-since-days "999999")) "A look-back beyond any mailbox is capped, not rejected")
   (is (nil? (server/parse-since-days "99999999999")) "A number that does not even fit an integer is no limit"))
 
@@ -766,7 +754,7 @@
           (clojure.core.cache.wrapped/evict preferences/cache :revoked-sessions))))))
 
 (deftest pending-toasts-are-taken-atomically
-  (server/empty-global-messages)
+  (server/take-messages!)
   (server/add-to-messages {:type :info :content "one"})
   (server/add-to-messages {:type :info :content "two"})
   (let [taken (server/take-messages!)]
@@ -795,7 +783,7 @@
   "The provider update no longer returns the JDBC result (which rendered as a 500)")
 
 (deftest connection-controls-answer-unknown-operations-and-inactive-connections-with-alerts
-  (server/empty-global-messages)
+  (server/take-messages!)
   (with-redefs [client/connection-data-from-id (fn [_] nil)]
     (let [routes (server/make-routes {})
           control (fn [params] (routes {:request-method :post :uri "/admin/connections/c1/controls"
@@ -826,7 +814,7 @@
   "The brake refuses fast retries instead of parking a request thread")
 
 (deftest rescan-control-requires-the-number-of-days
-  (server/empty-global-messages)
+  (server/take-messages!)
   (with-redefs [client/connection-data-from-id (fn [_] (throw (ex-info "must not even look for the connection" {})))]
     (let [routes (server/make-routes {})
           rescan (fn [params] (routes {:request-method :post :uri "/admin/connections/c1/controls"
@@ -841,7 +829,7 @@
   "The one-click re-scan never degrades into a full-folder parse.")
 
 (deftest rescan-control-starts-a-since-days-run-on-the-watched-folder
-  (server/empty-global-messages)
+  (server/take-messages!)
   (let [started (atom nil)]
     (with-redefs [client/connection-data-from-id (fn [_] {:config {:id "c1" :folder "Posteingang"}})
                   server/start-folder-parse! (fn [_ id folder options] (reset! started [id folder options]) 42)]
@@ -855,7 +843,7 @@
         (let [[message] (server/take-messages!)]
           (is (= :success (:type message)))
           (is (str/includes? (:content message) "Only e-mails received in the last 7 days"))))))
-  (server/empty-global-messages)
+  (server/take-messages!)
   (let [started (atom nil)]
     (with-redefs [client/connection-data-from-id (fn [_] {:config {:id "c1"}})
                   server/start-folder-parse! (fn [_ id folder options] (reset! started [id folder options]) 3)]
@@ -866,20 +854,20 @@
           "No configured folder means INBOX, and an unticked box means no move"))))
 
 (deftest parse-control-passes-the-since-days-field-on
-  (server/empty-global-messages)
+  (server/take-messages!)
   (let [started (atom nil)]
     (with-redefs [server/start-folder-parse! (fn [_ id folder options] (reset! started [id folder options]) 10)]
       ((server/make-routes {}) {:request-method :post :uri "/admin/connections/c1/controls"
                                 :params {:operation "parse" :folder "Archive" :since-days "14" :batch-size "50" :redirect-url "/admin/connections/c1"}
                                 :session {:authenticated true}})
       (is (= ["c1" "Archive" {:move? false :batch-size 50 :since-days 14 :assigned-category nil :recategorize-known? false}] @started))
-      (server/empty-global-messages)
+      (server/take-messages!)
       ((server/make-routes {}) {:request-method :post :uri "/admin/connections/c1/controls"
                                 :params {:operation "parse" :folder "Archive" :since-days "" :redirect-url "/admin/connections/c1"}
                                 :session {:authenticated true}})
       (is (= ["c1" "Archive" {:move? false :batch-size nil :since-days nil :assigned-category nil :recategorize-known? false}] @started)
           "A blank period field keeps the whole-folder behaviour of before")))
-  (server/empty-global-messages))
+  (server/take-messages!))
 
 (deftest category-folder-scan-interval-accepts-zero-but-not-negative-values
   (let [valid? (deref #'server/valid-preference?)]

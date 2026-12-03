@@ -1475,8 +1475,6 @@
                         :active-nav :system}
                        extra))))
 
-(defn empty-global-messages [] (take-messages!))
-
 (defn parse-batch-size
   "Parse the optional batch-size field of the folder parse form. Blank, non-numeric or non-positive
    input means 'no limit' (process the whole folder), matching the behaviour before the field existed."
