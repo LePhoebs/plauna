@@ -114,7 +114,7 @@
         database (stub-emails-db #(reset! query %) {:total 10 :size 1 :page 1})]
     (app/fetch-emails {:db database} {:search-text "test text" :size 1})
     (is (= {:where [:in :headers.message-id
-                    {:select [:bodies.message-id] :from [:bodies] :where [:like :bodies.content [:escape "%test text%" "\\"]]}]
+                    {:select [:bodies.message-id] :from [:bodies] :where [:raw ["MATCH(bodies.content) AGAINST (" [:lift "+test* +text*"] " IN BOOLEAN MODE)"]]}]
             :order-by [[:date :desc] [:headers.message-id :desc]]}
            @query))))
 
@@ -124,14 +124,14 @@
     (app/fetch-emails {:db database} {:filter "enriched-only" :search-text "test text" :size 1})
     (is (= {:where [:and [:and [:<> :metadata.category nil] [:<> :metadata.language nil]]
                     [:in :headers.message-id
-                     {:select [:bodies.message-id] :from [:bodies] :where [:like :bodies.content [:escape "%test text%" "\\"]]}]]
+                     {:select [:bodies.message-id] :from [:bodies] :where [:raw ["MATCH(bodies.content) AGAINST (" [:lift "+test* +text*"] " IN BOOLEAN MODE)"]]}]]
             :order-by [[:date :desc] [:headers.message-id :desc]]}
            @query))))
 
 (deftest emails-query-uses-mariadb-fulltext-with-short-term-fallback
   (let [query (atom nil)
         database (stub-emails-db #(reset! query %) {:total 0 :data []})]
-    (app/fetch-emails {:db database :db-type :mariadb}
+    (app/fetch-emails {:db database}
                       {:search-text "annual invo \"exact phrase\" AI" :size 20})
     (let [[sql & params] (honey/format (:where @query))]
       (is (re-find #"MATCH\(bodies\.content\) AGAINST \(\? IN BOOLEAN MODE\)" sql))
@@ -143,7 +143,7 @@
 (deftest emails-query-falls-back-for-stopwords-and-the-configured-token-length
   (let [query (atom nil)
         database (stub-emails-db #(reset! query %) {:total 0 :data []})]
-    (app/fetch-emails {:db database :db-type :mariadb :fulltext-min-token-length 4}
+    (app/fetch-emails {:db database :fulltext-min-token-length 4}
                       {:search-text "annual the www abc" :size 20})
     (let [[sql & params] (honey/format (:where @query))]
       (is (re-find #"MATCH\(bodies\.content\)" sql))
@@ -155,7 +155,7 @@
 (deftest emails-query-keeps-punctuation-only-search-literal-on-mariadb
   (let [query (atom nil)
         database (stub-emails-db #(reset! query %) {:total 0 :data []})]
-    (app/fetch-emails {:db database :db-type :mariadb}
+    (app/fetch-emails {:db database}
                       {:search-text "---" :size 20})
     (let [[sql & params] (honey/format (:where @query))]
       (is (not (re-find #"MATCH" sql)))
@@ -287,7 +287,7 @@
 (deftest handle-incoming-email-db-exception
   (let [analyzer (reify int/Analyzer (enrich-email [_ _] "test"))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] (throw (ex-info "test exception" {}))))
         test-result (app/handle-incoming-imap-email {} {} {:analyzer analyzer :db db})]
     (is (= :error (:result test-result))))
@@ -300,7 +300,7 @@
   (let [recorded (atom nil)
         analyzer (reify int/Analyzer (enrich-email [_ _] {:metadata {:category "test"}}))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] true)
              (update-email-folder [_ message-id folder] (reset! recorded [message-id folder])))
         client (reify int/EmailClient
@@ -311,31 +311,24 @@
     (is (= ["throw-1" ":inbox"] @recorded) "The e-mail stays findable in its source folder"))
   "A client exception during the move does not fail an e-mail that is already saved")
 
-(deftest handle-incoming-email-client-exception-move-false
-  (let [analyzer (reify int/Analyzer (enrich-email [_ _] {:metadata {:category "test"}}))
-        db (reify int/DB
-             (email-exists? [_ _] false)
-             (save-email [_ _] true))
-        client (reify int/EmailClient (move-email-to-category [_ _ _ _ _] (throw (ex-info "test exception" {}))))
-        test-result (app/handle-incoming-imap-email {} {:move? false} {:analyzer analyzer :db db :client client})]
-    (is (= :ok (:result test-result))))
-  "Client is not called if move=false")
-
-(deftest handle-incoming-email-client-exception-move-true
-  (let [analyzer (reify int/Analyzer (enrich-email [_ _] {:metadata {:category nil}}))
-        db (reify int/DB
-             (email-exists? [_ _] false)
-             (save-email [_ _] true))
-        client (reify int/EmailClient (move-email-to-category [_ _ _ _ _] (throw (ex-info "test exception" {}))))
-        test-result (app/handle-incoming-imap-email {} {:move? true} {:analyzer analyzer :db db :client client})]
-    (is (= :ok (:result test-result))))
-  "Client is not called if move=true but not category")
+(deftest the-client-moves-nothing-without-move-or-category
+  ;; The same e-mail is offered without move?, and with move? but no category: the client is never asked.
+  (doseq [[category move?] [["test" false] [nil true]]]
+    (let [moves (atom 0)
+          analyzer (reify int/Analyzer (enrich-email [_ _] {:metadata {:category category}}))
+          db (reify int/DB
+               (fetch-email-category-state [_ _] nil)
+               (save-email [_ _] true))
+          client (reify int/EmailClient (move-email-to-category [_ _ _ _ _] (swap! moves inc) "Somewhere"))
+          test-result (app/handle-incoming-imap-email {} {:move? move?} {:analyzer analyzer :db db :client client})]
+      (is (= :ok (:result test-result)))
+      (is (zero? @moves) (str "category " category ", move? " move?)))))
 
 (deftest handle-incoming-email-happy-path
   (let [recorded (atom nil)
         analyzer (reify int/Analyzer (enrich-email [_ _] {:metadata {:category "test"}}))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] true)
              (update-email-folder [_ message-id folder] (reset! recorded [message-id folder])))
         client (reify int/EmailClient (move-email-to-category [_ _ _ _ _] "Categories/Test"))
@@ -348,7 +341,7 @@
   (let [recorded (atom nil)
         analyzer (reify int/Analyzer (enrich-email [_ _] {:metadata {:category "test"}}))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] true)
              (update-email-folder [_ message-id folder] (reset! recorded [message-id folder])))
         client (reify int/EmailClient
@@ -364,7 +357,7 @@
                    (enrich-email [_ _] (throw (ex-info "existing email should not be enriched" {})))
                    (detect-language [_ _] (throw (ex-info "existing email should not be language-detected" {}))))
         db (reify int/DB
-             (email-exists? [_ message-id] (= "known-1" message-id))
+             (fetch-email-category-state [_ message-id] (when (= "known-1" message-id) {}))
              (save-email [_ _] (throw (ex-info "existing email should not be saved" {})))
              (update-email-folder [_ _ _] (throw (ex-info "existing email folder should not be updated" {}))))
         client (reify int/EmailClient
@@ -393,7 +386,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ email] (swap! saved-subjects conj (-> email :header :subject)))
              (update-email-folder [_ _ _] nil))]
     (is (= 3 (app/read-emails-from-folder {} "Newsletter" {:move? false} {:client client :analyzer analyzer :db db})))
@@ -423,7 +416,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ email] (swap! saved-subjects conj (-> email :header :subject)))
              (update-email-folder [_ _ _] nil))]
     (is (= 10 (app/read-emails-from-folder {} "INBOX" {:move? false :limit 3} {:client client :analyzer analyzer :db db})))
@@ -468,7 +461,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category "test"})))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
              (update-email-folder [_ message-id folder] (swap! recorded-folders conj [message-id folder])))]
     (is (= 10 (app/read-emails-from-folder {} "Old" {:move? false :batch-size 3 :on-complete #(deliver summary %)}
@@ -491,7 +484,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ message-id] (= "id-4" message-id))
+             (fetch-email-category-state [_ message-id] (when (= "id-4" message-id) {}))
              (save-email [_ _] nil)
              (record-parse-batch-email [_ batch-id message-id] (swap! recorded conj [batch-id message-id]))
              (update-email-folder [_ _ _] nil))]
@@ -541,7 +534,7 @@
         ;; The previous batch already stored the four newest messages.
         known #{"id-10" "id-9" "id-8" "id-7"}
         db (reify int/DB
-             (email-exists? [_ message-id] (contains? known message-id))
+             (fetch-email-category-state [_ message-id] (when (contains? known message-id) {}))
              (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
              (update-email-folder [_ _ _] nil))]
     (app/read-emails-from-folder {} "Old" {:move? false :batch-size 3 :on-complete #(deliver summary %)}
@@ -562,7 +555,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ message-id] (= "id-2" message-id))
+             (fetch-email-category-state [_ message-id] (when (= "id-2" message-id) {}))
              (save-email [_ _] nil)
              (update-email-folder [_ _ _] nil))]
     (app/read-emails-from-folder {} "Old" {:move? false :on-complete #(deliver summary %)}
@@ -613,7 +606,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ message-id] (= "id-11" message-id))
+             (fetch-email-category-state [_ message-id] (when (= "id-11" message-id) {}))
              (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
              (update-email-folder [_ _ _] nil))
         today (java.time.LocalDate/now (java.time.ZoneId/of "UTC"))]
@@ -636,7 +629,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] nil)
              (update-email-folder [_ _ _] nil))]
     (app/read-emails-from-folder {} "INBOX" {:move? false :since-days 3 :batch-size 2 :on-complete #(deliver summary %)}
@@ -654,7 +647,7 @@
         analyzer (reify int/Analyzer
                    (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] nil)
              (update-email-folder [_ _ _] nil))]
     (app/read-emails-from-folder {} "INBOX" {:move? false :since-days 3 :limit 2 :on-complete #(deliver summary %)}
@@ -809,7 +802,7 @@
     (app/fetch-emails {:db db} {:filter "all" :from-keys ["key-1" "key-2"] :page 1 :size 20})
     (is (= {:where [:in :headers.message-id
                     {:select [:communications.message-id] :from [:communications]
-                     :where [:and [:in :communications.type ["sender" ":sender" "from"]]
+                     :where [:and [:in :communications.type ["sender" "from"]]
                                   [:in :communications.contact-key ["key-1" "key-2"]]]}]
             :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
@@ -821,7 +814,7 @@
     (app/fetch-emails {:db db} {:filter "all" :to-keys ["key-3"] :page 1 :size 20})
     (is (= {:where [:in :headers.message-id
                     {:select [:communications.message-id] :from [:communications]
-                     :where [:and [:in :communications.type ["receiver" ":receiver"]]
+                     :where [:and [:in :communications.type ["receiver"]]
                                   [:in :communications.contact-key ["key-3"]]]}]
             :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
@@ -835,7 +828,7 @@
     (app/fetch-emails {:db db} {:filter "all" :from-keys-exclude ["key-1"] :page 1 :size 20})
     (is (= {:where [:not [:in :headers.message-id
                           {:select [:communications.message-id] :from [:communications]
-                           :where [:and [:in :communications.type ["sender" ":sender" "from"]]
+                           :where [:and [:in :communications.type ["sender" "from"]]
                                         [:in :communications.contact-key ["key-1"]]]}]]
             :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
@@ -847,7 +840,7 @@
     (app/fetch-emails {:db db} {:filter "all" :to-keys-exclude ["key-3"] :page 1 :size 20})
     (is (= {:where [:not [:in :headers.message-id
                           {:select [:communications.message-id] :from [:communications]
-                           :where [:and [:in :communications.type ["receiver" ":receiver"]]
+                           :where [:and [:in :communications.type ["receiver"]]
                                         [:in :communications.contact-key ["key-3"]]]}]]
             :order-by [[:date :desc] [:headers.message-id :desc]]}
            @captured)))
@@ -1051,7 +1044,7 @@
         checklist (app/filter-checklist {:db db} params :category)]
     (is (= [:in :headers.message-id
             {:select [:communications.message-id] :from [:communications]
-             :where [:and [:in :communications.type ["sender" ":sender" "from"]] [:in :communications.contact-key ["alice-key"]]]}]
+             :where [:and [:in :communications.type ["sender" "from"]] [:in :communications.contact-key ["alice-key"]]]}]
            @captured-where)
         "The category checklist's reachable set is scoped by the From filter")
     (is (= ["Work"] (mapv :label (:options checklist)))
@@ -1080,10 +1073,10 @@
       ;; filter's signature is present somewhere in the tree rather than pinning the exact shape.
       (let [flat (tree-seq coll? seq where)]
         (is (some #{:metadata.category} flat) "Metadata filter present")
-        (is (some #{:bodies.content} flat) "Content search present")
+        (is (some #{"MATCH(bodies.content) AGAINST ("} flat) "Content search present")
         (is (some #{:headers.subject} flat) "Subject filter present")
-        (is (some #{"sender" ":sender"} flat) "From filter present")
-        (is (some #{"receiver" ":receiver"} flat) "To filter present")
+        (is (some #{"sender"} flat) "From filter present")
+        (is (some #{"receiver"} flat) "To filter present")
         (is (some #{:headers.date} flat) "Date filter present"))))
   "All filters (metadata, content search, subject, from, to, category, date) combine with AND")
 
@@ -1148,7 +1141,7 @@
                    (enrich-email [_ email] (core-email/construct-enriched-email email {:language "eng" :language-confidence 0.9} {:category "test" :category-id 1 :category-confidence 0.8}))
                    (detect-language [_ _] {:code "eng" :confidence 0.9}))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ email] (swap! saved conj email))
              (update-email-folder [_ _ _] nil))
         client (reify int/EmailClient (current-folder-name [_ folder] (str folder)))
@@ -1171,7 +1164,7 @@
                  (nth-email-from-folder [_ n _] {:email {:header {:message-id (str "id-" n)}} :message n}))
         analyzer (reify int/Analyzer (enrich-email [_ email] (assoc email :metadata {:category nil})))
         db (reify int/DB
-             (email-exists? [_ _] false)
+             (fetch-email-category-state [_ _] nil)
              (save-email [_ _] nil)
              (update-email-folder [_ _ _] nil)
              (resolve-parse-failures [_ _ _ _ _] nil)
@@ -1201,7 +1194,7 @@
                      14 {:email {:header {:message-id "known-14"}} :message 14})))
         analyzer (reify int/Analyzer (enrich-email [_ email] (assoc email :metadata {:category "test"})))
         db (reify int/DB
-             (email-exists? [_ message-id] (= "known-14" message-id))
+             (fetch-email-category-state [_ message-id] (when (= "known-14" message-id) {}))
              (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
              (update-email-folder [_ _ _] nil)
              (parse-failure-keys [_ _ _] {:uids #{11 12 13 14} :message-ids #{}})
@@ -1246,7 +1239,7 @@
                  (nth-message-id-from-folder [_ _ _] "known")
                  (nth-message-identity-from-folder [_ _ _] {}))
         db (reify int/DB
-             (email-exists? [_ _] true))]
+             (fetch-email-category-state [_ _] {}))]
     (app/read-emails-from-folder {} "INBOX" {:on-complete #(deliver summary %)} {:client client :db db})
     (let [result (await-summary summary)]
       (is (not= ::timeout result) "on-complete runs although closing the folder threw an Error")
@@ -1261,7 +1254,7 @@
                  (nth-message-id-from-folder [_ n _] (str "id-" n)))
         db (reify int/DB
              (parse-failure-keys [_ _ _] {:uids #{} :message-ids #{"id-2"}})
-             (email-exists? [_ _] true)
+             (fetch-email-category-state [_ _] {})
              (resolve-parse-failures [_ _ folder uid message-id] (swap! deletes conj [folder uid message-id])))]
     (app/read-emails-from-folder {} "INBOX" {:on-complete #(deliver summary %)} {:client client :db db})
     (await-summary summary)
@@ -1287,11 +1280,10 @@
                  (close-folder-for-bulk-read [_ _] nil)
                  (nth-message-id-from-folder [_ n _] (str "id-" n)))
         db (reify int/DB
-             (email-exists? [_ _] true)
-             (fetch-email-location [_ message-id] (case message-id
-                                                    "id-3" {:folder "Old" :connection-id "conn-1"}
-                                                    "id-2" {:folder "INBOX" :connection-id "conn-1"}
-                                                    nil)))]
+             (fetch-email-category-state [_ message-id] (case message-id
+                                                          "id-3" {:folder "Old" :connection-id "conn-1"}
+                                                          "id-2" {:folder "INBOX" :connection-id "conn-1"}
+                                                          {:folder nil})))]
     (app/read-emails-from-folder {} "Old" {:on-complete #(deliver summary %)} {:client client :db db})
     (let [result (await-summary summary)]
       (is (= 3 (:skipped result)))
@@ -1326,24 +1318,6 @@
     (app/fetch-emails {:db db :time-zone "UTC"} {:filter "all" :date-from "nonsense" :date-to "2024-01-02" :page 1 :size 20})
     (is (= [:< :headers.date 1704240000] (:where @captured)) "The valid bound still applies"))
   "A date the browser or a bookmark could not format as ISO is dropped like a blank field")
-
-(deftest sqlite-body-search-is-resolved-once-and-inlined
-  (let [captured (atom nil)
-        lookups (atom 0)
-        db (reify int/DB
-             (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-content-match-ids [_ text _] (swap! lookups inc) (if (= "invoice" text) ["m-1" "m-2"] []))
-             (fetch-emails [_ _ customization] (reset! captured customization) {:data [] :total 0}))]
-    (app/fetch-emails {:db db :db-type :sqlite} {:filter "all" :search-text "invoice" :page 1 :size 20})
-    (is (= 1 @lookups) "The bodies table is scanned once per page load, not once per statement")
-    (is (= [:in :headers.message-id ["m-1" "m-2"]] (:where @captured)))
-    (app/fetch-emails {:db db :db-type :sqlite} {:filter "all" :search-text "nothing" :page 1 :size 20})
-    (is (= [:= 1 0] (:where @captured)) "No match means an empty list, without a subquery"))
-  "On SQLite the LIKE scan over every body runs once and its ids are inlined into the list, count and checklist queries")
 
 (deftest category-names-must-be-usable-as-imap-folder-names
   (is (nil? (app/category-name-problem "Invoices")))
@@ -1458,17 +1432,18 @@
 (deftest searches-keep-punctuation-and-ignore-quotes
   (let [query (atom nil)
         database (stub-emails-db #(reset! query %) {:total 0 :data []})]
-    (app/fetch-emails {:db database :db-type :mariadb} {:search-text "\"Nr. 5\" e-mail" :size 20})
+    (app/fetch-emails {:db database} {:search-text "\"Nr. 5\" e-mail" :size 20})
     (let [[_ & params] (honey/format (:where @query))]
       (is (every? (set params) ["%Nr. 5%" "%e-mail%"]) "Short words are searched as typed, punctuation included"))
     (app/fetch-emails {:db database} {:search-text "\"invoice\"" :size 1})
-    (is (= [:like :bodies.content [:escape "%invoice%" "\\"]]
+    (is (= [:raw ["MATCH(bodies.content) AGAINST (" [:lift "+\"invoice\""] " IN BOOLEAN MODE)"]]
            (get-in @query [:where 2 :where]))
-        "The substring search does not look for the quote characters")))
+        "Quotes mark a phrase; they are not searched for")))
+
+(def ^:private filed-state {:category-id 1 :folder "Categories/Shop" :connection-id "c1"})
 
 (defn- relocation-context [recorded still-there?]
   {:db (reify int/DB
-         (fetch-email-category-state [_ _] {:category-id 1 :folder "Categories/Shop" :connection-id "c1"})
          (update-email-folder [_ message-id folder] (swap! recorded conj [message-id folder]))
          (update-email-connection [_ _ _] nil))
    :client (reify int/EmailClient
@@ -1478,20 +1453,21 @@
 
 (deftest a-known-e-mail-moved-back-gets-its-new-location
   (let [recorded (atom [])]
-    (#'app/relocate-known-email! (relocation-context recorded false) "<moved@x>" "c1" "INBOX")
+    (#'app/relocate-known-email! (relocation-context recorded false) "<moved@x>" filed-state "c1" "INBOX")
     (is (= [["<moved@x>" "INBOX"]] @recorded) "Not in the recorded folder any more: the user moved it back")))
 
 (deftest a-second-copy-does-not-take-over-the-record
   (let [recorded (atom [])]
-    (#'app/relocate-known-email! (relocation-context recorded true) "<moved@x>" "c1" "INBOX")
+    (#'app/relocate-known-email! (relocation-context recorded true) "<moved@x>" filed-state "c1" "INBOX")
     (is (= [] @recorded) "Still in the category folder: the e-mail in INBOX is a duplicate (or the view was stale)"))
   (let [recorded (atom [])]
-    (#'app/relocate-known-email! (relocation-context recorded nil) "<moved@x>" "c1" "INBOX")
+    (#'app/relocate-known-email! (relocation-context recorded nil) "<moved@x>" filed-state "c1" "INBOX")
     (is (= [] @recorded) "Unknown (disconnected): nothing is changed")))
+
+(def ^:private stored-state {:category-id 1 :folder "INBOX" :connection-id "c1"})
 
 (defn- recategorize-db [writes]
   (reify int/DB
-    (fetch-email-category-state [_ _] {:category-id 1 :folder "INBOX" :connection-id "c1"})
     (update-email-category [_ message-id category-id confidence] (swap! writes conj [:category message-id category-id confidence]))
     (update-email-connection [_ message-id connection-id] (swap! writes conj [:connection message-id connection-id]))
     (update-email-folder [_ message-id folder] (swap! writes conj [:folder message-id folder]))
@@ -1504,7 +1480,7 @@
                  (nth-email-from-folder [_ _ _] (throw (ex-info "Without move nothing is downloaded" {}))))
         outcome (#'app/recategorize-known-email! client 5 "Trash" :trash-folder
                                                   {:assigned-category "Temporary" :assigned-category-id 7 :move? false :flag-jobs flag-jobs}
-                                                  {:db (recategorize-db writes)} "c1" "<old@x>")]
+                                                  {:db (recategorize-db writes)} "c1" "<old@x>" stored-state)]
     (is (= :recategorized outcome))
     (is (= [[:category "<old@x>" 7 1.0] [:connection "<old@x>" "c1"] [:folder "<old@x>" "Trash"]] @writes)
         "Like a manual change, with the folder it was found in as its place")
@@ -1515,7 +1491,7 @@
   (let [writes (atom [])
         outcome (#'app/recategorize-known-email! nil 5 "Trash" :trash-folder
                                                   {:assigned-category "Mail" :assigned-category-id 1}
-                                                  {:db (recategorize-db writes)} "c1" "<old@x>")]
+                                                  {:db (recategorize-db writes)} "c1" "<old@x>" stored-state)]
     (is (nil? outcome))
     (is (= [] @writes))))
 
@@ -1524,7 +1500,7 @@
         client (reify int/EmailClient
                  (email-by-uid-from-folder [_ _ _] {:email {:header {:message-id "<other@x>"}} :message nil :uid-validity 2}))
         db (reify int/DB
-             (email-exists? [_ _] (throw (ex-info "must not look further" {})))
+             (fetch-email-category-state [_ _] (throw (ex-info "must not look further" {})))
              (resolve-parse-failures [_ connection-id folder uid message-id] (swap! resolved conj [connection-id folder uid])))]
     (is (= :gone (#'app/retry-one-failure! client db :folder "INBOX" "c1" {:known-failures {:uids #{1} :message-ids #{}}}
                                            {:uid 1 :uid-validity 1 :message-id "<failed@x>"} {})))
@@ -1532,20 +1508,6 @@
     (is (= :gone (#'app/retry-one-failure! client db :folder "INBOX" "c1" {:known-failures {:uids #{1} :message-ids #{}}}
                                            {:uid 1 :message-id "<failed@x>"} {}))
         "Without a UIDVALIDITY the recorded Message-ID decides")))
-
-(deftest a-folder-parse-stops-when-plauna-pauses
-  (let [stopped @#'app/bulk-work-stopped
-        read (atom 0)
-        client (reify int/EmailClient
-                 (nth-message-id-from-folder [_ _ _] (swap! read inc) "<x@y>"))]
-    (try
-      (reset! stopped true)
-      (let [summary (#'app/process-folder-messages! client "INBOX" :folder {} {} {} [3 2 1]
-                                                     {:processed 0 :skipped 0 :errors 0 :examined 0})]
-        (is (re-find #"pausing" (:aborted summary)))
-        (is (= 3 (:remaining summary)))
-        (is (zero? @read) "No e-mail is read, so nothing more is written"))
-      (finally (reset! stopped false)))))
 
 (deftest suggestions-are-grouped-by-sender-or-domain
   (let [email (fn [id address name] {:header {:message-id id :subject id :date 0}
@@ -1564,13 +1526,6 @@
       (is (= "friend@else.example" (:key (first groups))) "The group with the most likely e-mail first")
       (is (= ["b" "a"] (mapv :message-id (:emails (second groups)))) "Most likely first within a group")
       (is (= [0.6 0.9] ((juxt :min-confidence :max-confidence) (second groups)))))))
-
-(deftest search-needles-match-what-sqlite-lowers
-  (let [needles @#'app/search-needles]
-    (is (= ["reise"] (needles "reise")))
-    (is (= #{"öster" "Öster"} (set (needles "öster"))) "SQLite keeps Ö in a lowered column")
-    (is (= #{"müßig" "mÜßig"} (set (needles "müßig"))) "ASCII letters are lowered by SQLite anyway; ß has no single upper-case letter")
-    (is (= 2 (count (needles "äöüäöü"))) "Beyond four such letters only all lower and all upper")))
 
 (deftest a-page-beyond-the-end-shows-the-last-page
   (let [pages (atom [])

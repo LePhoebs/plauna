@@ -1,12 +1,10 @@
 (ns plauna.util.sql
-  "Small dialect-neutral SQL helpers shared by the query builders in plauna.application and the
-   database layer."
+  "LIKE helpers for the query builders in plauna.application."
   (:require [clojure.string :as str]))
 
 (defn escape-like
   "Escape LIKE wildcards (% and _) and the escape character itself so user input matches literally.
-   Must be paired with an explicit ESCAPE '\\' in the LIKE expression: SQLite has no default escape
-   character, so without it '_' matches any character and '%' matches everything."
+   Paired with an explicit ESCAPE '\\' in the LIKE expression (see like-contains)."
   [text]
   (str/replace (str text) #"([\\%_])" "\\\\$1"))
 

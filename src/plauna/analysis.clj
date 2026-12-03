@@ -617,10 +617,7 @@
     (async/pipeline 4
                     events-channel
                     ;; keep: an already stored e-mail yields nil and is dropped (see handle-enrichment).
-                    ;; A barrier is passed on in order towards the database loop (see messaging/barrier!).
-                    (keep (fn [event] (if (messaging/barrier-event? event)
-                                        (assoc event :type :enriched-email)
-                                        (handle-enrichment event))))
+                    (keep handle-enrichment)
                     local-chan
                     true
                     (fn [^Throwable th] (t/log! {:level :error :error th} (.getMessage th))))))

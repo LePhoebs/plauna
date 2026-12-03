@@ -18,7 +18,7 @@
    [plauna.server :as server]
    [taoensso.telemere :as t])
   (:import [plauna.client ImapClient]
-           [plauna.database SqliteDB]
+           [plauna.database MariaDB]
            [plauna.analysis BasicAnalyzer])
   (:gen-class))
 
@@ -157,8 +157,7 @@
                         (doto (Thread. ^Runnable runnable "plauna-connection-retry") (.setDaemon true)))))]
       (.scheduleWithFixedDelay executor
                                ^Runnable (fn []
-                                           ;; Paused for the switch to MariaDB: the accounts stay disconnected.
-                                           (try (server/call-while-running! #(retry-unconnected-connections! context) (constantly nil))
+                                           (try (retry-unconnected-connections! context)
                                                 (catch Throwable e
                                                   (t/log! {:level :error :error e} "Retrying unconnected connections failed."))))
                                (long connection-retry-interval-seconds)
@@ -203,8 +202,8 @@
   (let [application-config (files/parse-config-from-cli-arguments args)
         db-config (try (db-cfg/load-config)
                        (catch clojure.lang.ExceptionInfo e
-                         ;; An unreadable db-config.edn or an unknown PLAUNA_DB_TYPE: stop with the reason
-                         ;; rather than start on a database nobody asked for.
+                         ;; An unreadable db-config.edn, or a configuration that still asks for SQLite:
+                         ;; stop with the reason.
                          (t/log! :error (.getMessage e))
                          (System/exit 1)))]
     (try (db/setup-db! db-config)
@@ -212,10 +211,7 @@
            ;; Only reached with PLAUNA_DB_STARTUP_TIMEOUT set; exit so a restart policy can try again.
            (t/log! {:level :error :error e} "MariaDB could not be reached within the startup timeout. Exiting.")
            (System/exit 1)))
-    (when (= :sqlite (db/db-type))
-      (files/check-and-create-database-file))
-    (let [context {:config application-config :client (ImapClient.) :db (SqliteDB.)
-                   :db-type (db/db-type)
+    (let [context {:config application-config :client (ImapClient.) :db (MariaDB.)
                    :fulltext-min-token-length (db/fulltext-min-token-length)
                    :analyzer (BasicAnalyzer.)}]
       (db/create-db)

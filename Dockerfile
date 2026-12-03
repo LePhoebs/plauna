@@ -14,7 +14,11 @@ COPY --from=frontend /usr/src/app/resources/public/js/vendor resources/public/js
 # answers the HTTP/2 upload-pack request with 401, which aborts the classpath build; HTTP/1.1
 # works, so pin it for the build stage only.
 RUN git config --global http.version HTTP/1.1
-RUN clojure -M:test
+# The tests run against a throwaway MariaDB server inside this build stage (see the script).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends mariadb-server \
+    && rm -rf /var/lib/apt/lists/*
+RUN scripts/test-with-mariadb.sh
 RUN clojure -T:build uber
 
 FROM eclipse-temurin:25-alpine

@@ -45,7 +45,6 @@
     (fetch-email-category-state [_ message-id]
       (some-> (get-in @state [:emails message-id])
               (as-> email (assoc (select-keys email [:category-id :folder :connection-id]) :category-confidence (:confidence email)))))
-    (email-exists? [_ message-id] (contains? (:emails @state) message-id))
     (save-email [_ email]
       (let [metadata (:metadata email)]
         (swap! state assoc-in [:emails (-> email :header :message-id)]

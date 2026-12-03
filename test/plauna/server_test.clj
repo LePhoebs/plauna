@@ -9,7 +9,6 @@
             [plauna.client.oauth :as oauth]
             [plauna.database :as db]
             [plauna.db-config]
-            [plauna.db-migration]
             [plauna.files :as files]
             [plauna.preferences :as preferences]
             [plauna.server :as server]
@@ -31,15 +30,12 @@
       (is (str/includes? (nth sql 2) "LEFT JOIN categories")))))
 
 (deftest yearly-statistics-query-does-not-use-a-reserved-alias
-  (doseq [[mariadb? expected-bucket]
-          [[true "YEAR(TIMESTAMPADD(second, date + 3600, '1970-01-01'))"]
-           [false "STRFTIME('%Y', date + 3600, 'unixepoch')"]]]
-    (with-redefs [db/mariadb? (constantly mariadb?)]
-      (let [sql (first (honey/format (db/email-statistics-query (ZoneId/of "Europe/Berlin"))))]
-        (is (str/includes? sql (str expected-bucket " AS time_bucket")))
-        (is (str/includes? sql (str "GROUP BY " expected-bucket)))
-        (is (not (re-find #"(?i)\bAS\s+interval\b" sql))))))
-  "MariaDB and SQLite aggregate by year in SQL instead of returning one row per timestamp")
+  (let [expected-bucket "YEAR(TIMESTAMPADD(second, date + 3600, '1970-01-01'))"
+        sql (first (honey/format (db/email-statistics-query (ZoneId/of "Europe/Berlin"))))]
+    (is (str/includes? sql (str expected-bucket " AS time_bucket")))
+    (is (str/includes? sql (str "GROUP BY " expected-bucket)))
+    (is (not (re-find #"(?i)\bAS\s+interval\b" sql))))
+  "E-mails are aggregated by year in SQL instead of returning one row per timestamp")
 
 (defn- ok-handler [_] {:status 200 :body "secret"})
 
@@ -879,46 +875,6 @@
           "A blank period field keeps the whole-folder behaviour of before")))
   (server/empty-global-messages))
 
-(defn- temp-dir []
-  (str (java.nio.file.Files/createTempDirectory "plauna-sqlite-test" (make-array java.nio.file.attribute.FileAttribute 0))))
-
-(defn- sqlite-with-connections [path n]
-  (let [ds (next.jdbc/get-datasource {:jdbcUrl (str "jdbc:sqlite:" path)})]
-    (next.jdbc/execute! ds ["CREATE TABLE connections (id TEXT)"])
-    (dotimes [i n] (next.jdbc/execute! ds ["INSERT INTO connections VALUES (?)" (str i)]))
-    ds))
-
-(deftest old-sqlite-is-only-offered-while-mariadb-is-active
-  (let [dir (temp-dir)]
-    (with-redefs [files/file-dir (constantly dir)]
-      (sqlite-with-connections (files/path-to-db-file) 1)
-      (with-redefs [db/db-type (constantly :sqlite)]
-        (is (nil? (server/old-sqlite-info)) "The active SQLite database is never offered for deletion"))
-      (let [active-ds (sqlite-with-connections (str dir "/active.db") 3)]
-        (with-redefs [db/db-type (constantly :mariadb)
-                      db/ds (constantly active-ds)]
-          (let [info (server/old-sqlite-info)]
-            (is (= (files/path-to-db-file) (:path info)))
-            (is (= {:label "IMAP connections" :sqlite 1 :mariadb 3} (first (:counts info)))
-                "The page compares the outdated SQLite copy with the active database")
-            (is (= "–" (:sqlite (second (:counts info)))) "A table the file does not have is shown as a dash")))))))
-
-(deftest delete-old-sqlite-requires-mariadb-and-confirmation
-  (let [dir (temp-dir)]
-    (with-redefs [files/file-dir (constantly dir)]
-      (sqlite-with-connections (files/path-to-db-file) 1)
-      (let [db-file (java.io.File. ^String (files/path-to-db-file))]
-        (with-redefs [db/db-type (constantly :sqlite)]
-          (is (= "error" (:type (server/delete-old-sqlite! server/sqlite-delete-confirmation))))
-          (is (.exists db-file) "The active SQLite database must never be deleted"))
-        (with-redefs [db/db-type (constantly :mariadb)]
-          (is (= "error" (:type (server/delete-old-sqlite! "delete"))))
-          (is (.exists db-file) "Without the exact confirmation nothing is deleted")
-          (is (= "success" (:type (server/delete-old-sqlite! " Delete SQLite "))))
-          (is (not (.exists db-file)))
-          (is (= "error" (:type (server/delete-old-sqlite! server/sqlite-delete-confirmation)))
-              "A second request reports that there is nothing left to delete"))))))
-
 (deftest category-folder-scan-interval-accepts-zero-but-not-negative-values
   (let [valid? (deref #'server/valid-preference?)]
     (is (valid? :category-folder-scan-interval "0"))
@@ -1154,141 +1110,6 @@
                   db/add-language-preferences (fn [prefs] (reset! added prefs))]
       (server/language-preferences)
       (is (= [["deu" false]] @added)))))
-
-(deftest maintenance-refuses-changes-until-the-restart
-  (let [flag @#'server/maintenance?
-        handler (server/wrap-maintenance (fn [_] {:status 200}))]
-    (try
-      (reset! flag true)
-      (is (= 503 (:status (handler {:request-method :post :uri "/metadata/category"}))))
-      (is (= 503 (:status (handler {:request-method :get :uri "/emails"}))) "Only the database page stays open: some pages write while shown")
-      (is (= 200 (:status (handler {:request-method :post :uri "/admin/database/config"}))) "The database page still works")
-      (finally (reset! flag false)))))
-
-(deftest migration-drains-admitted-web-requests-before-copying
-  (let [flag @#'server/maintenance?
-        wait-work @#'server/await-work!
-        started (promise)
-        finish-request (promise)
-        draining (promise)
-        committed (atom false)
-        handler (server/wrap-maintenance
-                 (fn [_]
-                   (deliver started true)
-                   (when (deref finish-request 3000 false) (reset! committed true))
-                   {:status 204}))]
-    (with-redefs-fn {#'server/await-work! (fn [& args]
-                                         (deliver draining true)
-                                         (apply wait-work args))
-                     #'server/running-writers (constantly [])
-                     #'plauna.messaging/barrier! (constantly {:ok true})
-                     #'plauna.client/disconnect-all (fn [] nil)
-                     #'plauna.client/stop-health-checks! (fn [] nil)
-                     #'server/stop-training-scheduler! (fn [] nil)
-                     #'server/stop-retention-scheduler! (fn [] nil)
-                     #'app/stop-bulk-work! (fn [] nil)}
-      (fn []
-        (let [request (future (handler {:request-method :post :uri "/metadata/category"}))]
-          (try
-            (is (deref started 2000 false))
-            (let [copy (future (#'server/enter-maintenance!) @committed)]
-              (is (deref draining 2000 false))
-              (is (= 503 (:status (handler {:request-method :post :uri "/metadata/category"}))))
-              (is (= :waiting (deref copy 150 :waiting)))
-              (deliver finish-request true)
-              (is (true? (deref copy 3000 false)) "A write admitted before maintenance is included in the copy")
-              (is (= 204 (:status (deref request 2000 {})))))
-            (finally
-              (deliver finish-request true)
-              (reset! flag false))))))))
-
-(deftest a-refused-migration-gives-the-lock-back
-  (let [job @#'server/event-bus-job]
-    (with-redefs-fn {#'server/render-database-page (fn [page] {:status 200 :page page})
-                     #'server/running-writers (constantly [])
-                     #'plauna.db-migration/migrate! (fn [_pause!] {:ok false :error "MariaDB already contains e-mails."})
-                     #'plauna.db-config/load-config (constantly {:type :mariadb})}
-      (fn []
-        (let [response ((server/make-routes {}) {:request-method :post :uri "/admin/database/migrate" :session {:authenticated true}})]
-          (is (re-find #"already contains" (get-in response [:page :message :text])))
-          (is (nil? @job) "An import or another attempt may run again")
-          (is (false? (server/in-maintenance?)) "Nothing was paused"))))))
-
-(deftest a-migration-waits-for-running-work-before-anything-is-paused
-  (let [migrated (atom false)]
-    (with-redefs-fn {#'server/render-database-page (fn [page] {:status 200 :page page})
-                     #'server/running-writers (constantly ["a folder parse or retry"])
-                     #'plauna.db-migration/migrate! (fn [_] (reset! migrated true) {:ok true})
-                     #'plauna.db-config/load-config (constantly {:type :mariadb})}
-      (fn []
-        (let [response ((server/make-routes {}) {:request-method :post :uri "/admin/database/migrate" :session {:authenticated true}})]
-          (is (re-find #"wait until this has finished: a folder parse" (get-in response [:page :message :text])))
-          (is (false? @migrated))
-          (is (nil? @@#'server/event-bus-job)))))))
-
-(deftest the-copy-only-starts-once-nothing-writes
-  (let [busy-until (+ (System/currentTimeMillis) 300)]
-    (with-redefs-fn {#'server/running-writers (fn [] (if (< (System/currentTimeMillis) busy-until) ["a folder parse or retry"] []))}
-      (fn []
-        (is (true? (server/await-no-writers! 5000 50)))
-        (is (>= (System/currentTimeMillis) busy-until) "It returned only after the parse had ended"))))
-  (with-redefs-fn {#'server/running-writers (constantly ["a training run"])}
-    (fn []
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"could not pause.*a training run.*Nothing was copied"
-                            (server/await-no-writers! 200 50))
-          "Work that does not end stops the migration instead of copying a changing database"))))
-
-(deftest maintenance-also-refuses-the-oauth-callback
-  (let [flag @#'server/maintenance?
-        handler (server/wrap-maintenance (fn [_] {:status 200}))]
-    (try
-      (reset! flag true)
-      (is (= 503 (:status (handler {:request-method :get :uri "/oauth2/callback"}))))
-      (finally (reset! flag false)))))
-
-(deftest maintenance-lets-only-the-database-page-through
-  (let [flag @#'server/maintenance?
-        added (atom nil)]
-    (try
-      (reset! flag true)
-      (with-redefs [db/get-language-preferences (fn [] [{:language "eng"}])
-                    db/get-languages (fn [] [{:language "deu"}])
-                    db/add-language-preferences (fn [prefs] (reset! added prefs))]
-        (let [handler (server/wrap-maintenance (server/make-routes {}))]
-          (is (= 503 (:status (handler {:request-method :get :uri "/admin/languages" :session {:authenticated true}}))))
-          (is (nil? @added) "Showing the language page would have recorded \"deu\"")))
-      (let [handler (server/wrap-maintenance (fn [_] {:status 200}))]
-        (is (= 200 (:status (handler {:request-method :get :uri "/admin/database"}))))
-        (is (= 200 (:status (handler {:request-method :post :uri "/login"}))))
-        (is (= 200 (:status (handler {:request-method :get :uri "/css/tailwind.css"}))))
-        (is (= 503 (:status (handler {:request-method :get :uri "/emails"})))))
-      (finally (reset! flag false)))))
-
-(deftest e-mails-that-could-not-be-saved-stop-the-copy
-  (let [copied (atom false)
-        flag @#'server/maintenance?
-        job @#'server/event-bus-job]
-    (try
-      (with-redefs-fn {#'server/render-database-page (fn [page] {:status 200 :page page})
-                       #'server/running-writers (constantly [])
-                       #'plauna.messaging/barrier! (constantly {:ok false :failed ["<lost@x>"]})
-                       #'plauna.client/disconnect-all (fn [] nil)
-                       #'plauna.client/stop-health-checks! (fn [] nil)
-                       #'server/stop-training-scheduler! (fn [] nil)
-                       #'server/stop-retention-scheduler! (fn [] nil)
-                       #'plauna.application/stop-bulk-work! (fn [] nil)
-                       ;; Like the real migrate!: the copy only follows a pause that returned.
-                       #'plauna.db-migration/migrate! (fn [pause!]
-                                                        (try (pause!) (reset! copied true) {:ok true}
-                                                             (catch Exception e {:ok false :error (.getMessage e)})))
-                       #'plauna.db-config/load-config (constantly {:type :mariadb})}
-        (fn []
-          (let [response ((server/make-routes {}) {:request-method :post :uri "/admin/database/migrate" :session {:authenticated true}})
-                text (get-in response [:page :message :text])]
-            (is (false? @copied) "Nothing is copied")
-            (is (re-find #"1 e-mail\(s\) could not be saved.*<lost@x>" text))
-            (is (re-find #"Start the migration again" text) "The way on is named"))))
-      (finally (reset! flag false) (reset! job nil)))))
 
 (deftest category-page-renders-every-tab-with-pending-messages
   (with-redefs [app/category-email-count (fn [_ _] 3)

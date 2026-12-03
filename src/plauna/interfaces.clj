@@ -20,13 +20,11 @@
   (save-category [this category-name destination-folder color flag-color retention-days archive] "Create a category; archive is {:archive-days :archive-folder} (see update-category).")
   (update-category [this id destination-folder color flag-color retention-days archive] "Set the IMAP folder that emails of this category should be moved to (a blank value restores the default 'Categories/<Name>' behaviour), its display color, its Apple Mail flag color (nil: no flag), the days after which its e-mails go to the trash (nil: never) and archive {:archive-days :archive-folder}: the days after which they move to a holding folder (nil: never) and that folder (nil: 'Temporary').")
   (update-email-folder [this message-id folder] "Record the IMAP folder a message currently lives in.")
-  (email-exists? [this message-id] "Return true if a header with this message-id is already in the database.")
   (record-parse-batch-email [this batch-id message-id] "Remember that message-id was newly saved by the folder parse run batch-id.")
   (record-parse-failure [this failure] "Remember a message that could not be read or processed: {:connection-id :folder :uid :message-number :message-id :subject :error}. A repeated failure of the same UID updates the existing entry.")
   (resolve-parse-failures [this connection-id folder uid message-id] "Forget recorded failures of a message that was read successfully after all, matched by UID or Message-ID.")
   (parse-failure-keys [this connection-id folder] "The identities of the recorded failures of a folder: {:uids #{...} :message-ids #{...}}, so a run only resolves failures that exist.")
   (fetch-parse-batch-message-ids [this batch-id] "The Message-IDs saved by a folder parse run, newest first.")
-  (fetch-email-location [this message-id] "Where a stored e-mail is known to live: {:folder ... :connection-id ...}, or nil.")
   (fetch-categorized-message-ids-in-folder [this connection-id folder] "The Message-IDs of stored, categorized e-mails whose recorded location is the given folder of the connection.")
   (fetch-email-category-state [this message-id] "What is known about a stored e-mail: {:category-id :category-confidence :folder :connection-id}, or nil when no e-mail with this message-id is stored.")
   (update-email-category [this message-id category-id confidence] "Set the category of a stored e-mail (confidence 1.0 marks an explicit user decision).")
@@ -34,7 +32,6 @@
   (fetch-category-folder-watermark [this connection-id folder] "How far the category folder scan has read a folder: {:uid-validity :last-uid}, or nil when it was never scanned.")
   (save-category-folder-watermark [this connection-id folder uid-validity last-uid] "Remember the highest UID of a category folder the scan has handled, together with the folder's UIDVALIDITY.")
   (fetch-parse-batch [this id] "Get one folder parse run by id, or nil.")
-  (fetch-content-match-ids [this search-text date-where] "The message ids whose body content contains search-text literally, among the e-mails matching date-where (a where-clause on headers.date; nil for all) (used to resolve a body search once per page instead of once per statement). nil when the lookup is not available.")
   (save-email [this email]))
 
 (defprotocol EmailClient

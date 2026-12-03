@@ -191,14 +191,11 @@
     (async/pipeline 4
                     events-channel
                     (map (fn [event]
-                           (if (messaging/barrier-event? event)
-                             ;; Passed on in order, behind every e-mail received before it (see messaging/barrier!).
-                             (assoc event :type :parsed-enrichable-email)
-                             (let [[original-event parsed-email] (parse-or-discard [event (:payload event)])]
-                               (cond
-                                 (nil? parsed-email) (discarded-email-event original-event :unparseable)
-                                 (with-message-id? parsed-email) (parsed-email-event original-event parsed-email)
-                                 :else (discarded-email-event original-event :no-message-id))))))
+                           (let [[original-event parsed-email] (parse-or-discard [event (:payload event)])]
+                             (cond
+                               (nil? parsed-email) (discarded-email-event original-event :unparseable)
+                               (with-message-id? parsed-email) (parsed-email-event original-event parsed-email)
+                               :else (discarded-email-event original-event :no-message-id)))))
                     local-channel
                     true
                     (fn [^Throwable th]

@@ -8,15 +8,8 @@
             [plauna.core.flags :as flags]
             [plauna.preferences :as preferences]
             [plauna.util.page :as page]
-            [plauna.util.sql :as sql]
-            [cheshire.core :as json])
+            [plauna.util.sql :as sql])
   (:import (jakarta.mail Folder)))
-
-(def ^:private like-contains
-  "See plauna.util.sql/like-contains: the same escaping the database layer uses for its own LIKE scans."
-  sql/like-contains)
-
-(def ^:private default-fulltext-min-token-length 3)
 
 (def ^:private innodb-default-stopwords
   "The built-in InnoDB stopword list. Falling back to LIKE for these words preserves the literal
@@ -65,11 +58,11 @@
                       [[:raw ["MATCH(bodies.content) AGAINST ("
                                [:lift (str/join " " boolean-parts)]
                                " IN BOOLEAN MODE)"]]])
-                    (map #(like-contains :bodies.content %) like-terms))]
+                    (map #(sql/like-contains :bodies.content %) like-terms))]
     (cond
       ;; Input containing only punctuation has no FULLTEXT token. Keep literal substring semantics
       ;; for that edge case instead of accidentally turning a non-blank search into no condition.
-      (empty? conditions) (like-contains :bodies.content search-text)
+      (empty? conditions) (sql/like-contains :bodies.content search-text)
       (= 1 (count conditions)) (first conditions)
       :else (into [:and] conditions))))
 
@@ -101,64 +94,20 @@
       :from [table]
       :where related-condition}]))
 
-(def max-inlined-search-ids
-  "Up to this many body-search matches are inlined as an IN list instead of repeating the LIKE subquery.
-   Well below SQLite's default bind-variable limit (32766), and a bigger result set means the search is
-   not selective anyway."
-  5000)
-
-(defn- literal-search-text
-  "The text the substring search (SQLite) looks for: the input without its double quotes, which mark a
-   phrase - the substring search treats all input as one phrase anyway, and a literal quote would make
-   \"invoice\" find nothing."
-  [search-text]
-  (some-> search-text (str/replace "\"" "") str/trim))
-
-(defn- resolve-search-ids
-  "SQLite only: resolve the message ids whose body contains search-text so the page and count can share
-   them instead of each scanning bodies with LIKE. date-where (nil without a date filter) restricts the
-   scan to the e-mails of the date range up front. nil when unavailable (the caller keeps the subquery)."
-  [db db-type search-text date-where]
-  (when (= :sqlite db-type)
-    (try (int/fetch-content-match-ids db (literal-search-text search-text) date-where)
-         (catch Exception e
-           (t/log! {:level :warn :error e} "Could not pre-resolve the body search; using the subquery instead.")
-           nil))))
-
 (defn- content->where
-  "Build a where-clause matching e-mails whose body content contains search-text. A blank/nil
-   search-text adds no filter. When a date filter is active, correlated? selects a date-first EXISTS
-   plan; otherwise the matching message ids are resolved once with a non-correlated IN subquery.
-   MariaDB uses its FULLTEXT index; SQLite retains the literal substring search and, when the ids were
-   resolved up front (resolved-ids, see resolve-search-ids), inlines them."
-  [search-text correlated? fulltext-min-token-length resolved-ids]
-  (when-not (str/blank? (literal-search-text search-text))
-    (cond
-      fulltext-min-token-length
-      (related-message->where :bodies :bodies.message-id
-                              (maria-fulltext-condition search-text fulltext-min-token-length)
-                              correlated?)
-
-      (and (some? resolved-ids) (empty? resolved-ids))
-      [:= 1 0]
-
-      (and (some? resolved-ids) (<= (count resolved-ids) max-inlined-search-ids))
-      [:in :headers.message-id (vec resolved-ids)]
-
-      ;; Too many ids for bind variables: pass them as ONE JSON array parameter instead of repeating the
-      ;; LIKE scan over every body in the list, count and category statements (SQLite's json_each).
-      (some? resolved-ids)
-      [:in :headers.message-id {:select [:value] :from [[[:json_each (json/generate-string (vec resolved-ids))]]]}]
-
-      :else
-      (related-message->where :bodies :bodies.message-id
-                              (like-contains :bodies.content (literal-search-text search-text))
-                              correlated?))))
+  "Build a where-clause matching e-mails whose body content contains search-text, through MariaDB's
+   FULLTEXT index (see maria-fulltext-condition). A blank/nil search-text (double quotes alone count as
+   blank) adds no filter. When a date filter is active, correlated? selects a date-first EXISTS plan;
+   otherwise the matching message ids are resolved once with a non-correlated IN subquery."
+  [search-text correlated? fulltext-min-token-length]
+  (when-not (str/blank? (some-> search-text (str/replace "\"" "")))
+    (related-message->where :bodies :bodies.message-id
+                            (maria-fulltext-condition search-text fulltext-min-token-length)
+                            correlated?)))
 
 (defn- contact-keys->where
   "Build a where-clause for e-mails with a participant of one of participant-types (e.g.
-   [\"sender\" \":sender\"] — legacy rows may store the type with a leading colon, see the defensive
-   strip in core.email/construct-participants). selection is {:include [...]} to match only those
+   sender-types). selection is {:include [...]} to match only those
    contact-keys, or {:exclude [...]} to hide the e-mails that involve one of those contact-keys (the
    checklist UI starts with whichever list is shorter — see email-filters.js — so a mailbox
    with hundreds of senders never has to send hundreds of query parameters just to exclude a few).
@@ -188,13 +137,16 @@
 
     :else nil))
 
+(def ^:private sender-types
+  "The participant types that count as an e-mail's sender: its From address and its sender (the Sender
+   header, the only one stored for e-mails saved before both were kept)."
+  ["sender" "from"])
+
 (defn- sender-keys->where [selection correlated?]
-  ;; "from" too: the From filter finds an e-mail by its From address and by its sender (the Sender
-  ;; header, the only one stored for e-mails saved before both were kept).
-  (contact-keys->where ["sender" ":sender" "from"] selection correlated?))
+  (contact-keys->where sender-types selection correlated?))
 
 (defn- recipient-keys->where [selection correlated?]
-  (contact-keys->where ["receiver" ":receiver"] selection correlated?))
+  (contact-keys->where ["receiver"] selection correlated?))
 
 (defn- subject-values->where
   "selection is {:include [...]} to match only those subjects, or {:exclude [...]} to match every
@@ -311,11 +263,6 @@
                               :from [:parse-batch-emails]
                               :where [:= :parse-batch-emails.batch-id batch-id]}]))
 
-(def ^:private suggestion-sender-types
-  "The participant types that count as an e-mail's sender for the suggestion filter (see
-   sender-keys->where: legacy rows may store the type with a leading colon)."
-  ["sender" ":sender" "from"])
-
 (def suggestion-methods
   "How the suggestion filter finds e-mails that may belong into a category: \"sender\" - a sender
    address that already has e-mails in the category; \"domain\" - the same for the sender's domain;
@@ -338,9 +285,7 @@
 
 (defn- suggestion-score
   "The stored model score of the current e-mail (headers.message_id) for category-id, as a subquery to
-   sort by. The id is inlined, not bound: the list's count query drops the ORDER BY clause (see
-   db/convert-to-count) but would keep a bound parameter of it. It is a parsed number, so inlining is
-   safe."
+   sort by. The id is a parsed number, so inlining it is safe."
   [category-id]
   {:select [:suggest-score.confidence]
    :from [[:category-scores :suggest-score]]
@@ -374,7 +319,7 @@
                             :join [[:contacts :suggest-contacts-in] [:= :suggest-contacts-in.contact-key :suggest-comms-in.contact-key]
                                    [:metadata :suggest-metadata-in] [:= :suggest-metadata-in.message-id :suggest-comms-in.message-id]]
                             :where [:and
-                                    [:in :suggest-comms-in.type suggestion-sender-types]
+                                    [:in :suggest-comms-in.type sender-types]
                                     [:= :suggest-metadata-in.category category-id]
                                     [:like :suggest-contacts-in.address "%@%"]]}]
       [:and
@@ -383,7 +328,7 @@
                                  :from [[:communications :suggest-comms]]
                                  :join [[:contacts :suggest-contacts] [:= :suggest-contacts.contact-key :suggest-comms.contact-key]]
                                  :where [:and
-                                         [:in :suggest-comms.type suggestion-sender-types]
+                                         [:in :suggest-comms.type sender-types]
                                          [:in (address-key :suggest-contacts.address) category-senders]]}]])))
 
 (defn- suggestion-filter-label
@@ -396,8 +341,8 @@
       (i18n/t :list.suggested-sender [category-name]))))
 
 (defn- count-emails [db where]
-  (or (:total (int/fetch-emails db {:entity :enriched-email :strict false :page (page/page-request 1 1) :with-bodies false}
-                                (cond-> {:order-by [[:date :desc]]} where (assoc :where where))))
+  (or (:total (int/fetch-emails db {:entity :enriched-email :strict false :count-only true}
+                                (if where {:where where} {})))
       0))
 
 (def suggestion-method-order
@@ -442,10 +387,9 @@
 (defn- suggestion-sender
   "The address a suggested e-mail is grouped by: its From address, else its envelope sender."
   [email]
-  (let [contacts (:participants email)
-        contact (or (first (filter #(contains? #{:from "from" ":from"} (:type %)) contacts))
-                    (first (filter #(contains? #{:sender "sender" ":sender"} (:type %)) contacts)))]
-    contact))
+  (let [contacts (:participants email)]
+    (or (first (filter #(= :from (:type %)) contacts))
+        (first (filter #(= :sender (:type %)) contacts)))))
 
 (defn group-suggestions
   "Group suggested e-mails by sender address (by the part after the @ for the domain method), the
@@ -667,19 +611,12 @@
         zone-id (context-zone-id context)
         date-filter (date->where (:date-from parameters) (:date-to parameters) zone-id)
         date-filter-active? (some? date-filter)
-        fulltext-min-token-length (when (= :mariadb (:db-type context))
-                                    (long (or (:fulltext-min-token-length context)
-                                              default-fulltext-min-token-length)))
-        search-text (:search-text parameters)
         ;; On the list request the page query and count share this body-search predicate.
-        content-where (content->where search-text date-filter-active? fulltext-min-token-length
-                                      (when-not (or (str/blank? (literal-search-text search-text)) fulltext-min-token-length)
-                                        (resolve-search-ids db (:db-type context) search-text date-filter)))]
+        content-where (content->where (:search-text parameters) date-filter-active?
+                                      (long (or (:fulltext-min-token-length context) 3)))]
     {:db db
      :selections {:category category-selection :subject subject-selection :from from-selection :to to-selection}
      :date-filter date-filter
-     :date-filter-active? date-filter-active?
-     :content-where content-where
      :other-where (fn [excluding]
                     (other-filters-where parameters date-filter content-where excluding
                                          category-selection subject-selection from-selection to-selection))}))
@@ -750,20 +687,6 @@
 
     :else {:options [] :truncated false}))
 
-(defn- search-needles
-  "The lower-case needle, plus what it looks like in a column lowered by SQLite: its lower() folds only
-   ASCII letters, so \"Österreich\" stays \"Österreich\" and the needle \"öster\" alone misses it.
-   Every mix of lower- and upper-case non-ASCII letters is tried (up to four such letters; beyond that
-   only all lower and all upper). MariaDB lowers everything, where the extra variants never match."
-  [needle]
-  (let [non-ascii (vec (keep-indexed (fn [i c] (when (and (> (int c) 127) (not= c (Character/toUpperCase (char c)))) i)) needle))
-        upper-at (fn [positions] (let [chars (vec needle)]
-                                   (apply str (reduce (fn [cs i] (update cs i #(Character/toUpperCase (char %)))) chars positions))))]
-    (cond (empty? non-ascii) [needle]
-          (> (count non-ascii) 4) (distinct [needle (upper-at non-ascii)])
-          :else (distinct (for [mask (range (bit-shift-left 1 (count non-ascii)))]
-                            (upper-at (keep-indexed (fn [bit i] (when (bit-test mask bit) i)) non-ascii)))))))
-
 (defn filter-options
   "The values of the column filter column (:subject :from :to) that contain query, ignoring case,
    scoped like that column's initial checklist (see filter-checklist). The checklist is cut off at
@@ -776,9 +699,8 @@
     (if (or (nil? spec) (str/blank? needle))
       []
       (let [{:keys [db selections other-where]} (filter-scope context parameters)
-            search-where (into [:or] (for [column-name search-columns
-                                           variant (search-needles needle)]
-                                       [:> [:instr [:lower column-name] variant] 0]))
+            search-where (into [:or] (for [column-name search-columns]
+                                       [:> [:instr [:lower column-name] needle] 0]))
             items (vec (fetch db (combine-wheres [(other-where column) search-where])))]
         (mapv (partial checklist-option key-fn label-fn)
               (annotate-checked-by items (get selections column) key-fn))))))
@@ -792,22 +714,13 @@
    one is shorter for a new selection. Each checklist is loaded separately by filter-checklist.
    The per-row category reassignment dropdown always offers every category."
   [context parameters]
-  (let [{:keys [db selections date-filter date-filter-active? content-where]} (filter-scope context parameters)
+  (let [{:keys [db selections date-filter other-where]} (filter-scope context parameters)
         {category-selection :category subject-selection :subject from-selection :from to-selection :to} selections
         cat-list (categories db)
         column-filter-active? (boolean (some selection-filter-active? [subject-selection from-selection to-selection category-selection]))
         show-column-filters? (or column-filter-active? (= "on" (:filters parameters)))
-        batch-where (batch->where (:batch parameters))
         suggestion (suggestion-parameters parameters)
-        where (combine-wheres [date-filter
-                               batch-where
-                               (filter->where (:filter parameters))
-                               (suggestion->where suggestion)
-                               content-where
-                               (subject-values->where subject-selection)
-                               (sender-keys->where from-selection date-filter-active?)
-                               (recipient-keys->where to-selection date-filter-active?)
-                               (category-ids->where category-selection)])
+        where (other-where nil)
         ;; Model suggestions come most likely first: the list is meant to be reviewed from the top. The
         ;; Message-ID last makes the order total: rows with the same date (or none) could otherwise come
         ;; in another order for each page on MariaDB, and one would show up twice while another never did.
@@ -832,7 +745,7 @@
           category-active? (selection-filter-active? category-selection)
           search-active? (not (str/blank? (:search-text parameters)))
           date-active? (some? date-filter)
-          batch-active? (some? batch-where)
+          batch-active? (some? (batch->where (:batch parameters)))
           suggestion-active? (some? suggestion)
           metadata-active? (contains? #{"enriched-only" "without-category" "model-assigned"} (:filter parameters))]
       {:data (:data result)
@@ -1117,21 +1030,6 @@
 
 (defonce ^:private messages-in-flight (atom #{}))
 
-(defn messages-in-progress
-  "How many incoming e-mails are being saved right now (see incoming-email-workflow)."
-  []
-  (count @messages-in-flight))
-
-(defonce ^:private bulk-work-stopped
-  ;; Set for the switch to MariaDB (see plauna.server/enter-maintenance!): folder parses and moves to
-  ;; category folders end at their next e-mail instead of writing on.
-  (atom false))
-
-(defn stop-bulk-work!
-  "Make running folder parses and moves stop at the next e-mail; new ones end at once."
-  []
-  (reset! bulk-work-stopped true))
-
 (defn- claim-message!
   "True when message-id was not being processed yet and is now claimed by the caller."
   [message-id]
@@ -1159,12 +1057,13 @@
    folder and report the e-mail as missing. Only when the recorded folder no longer holds it: a second
    copy with the same Message-ID (a list mail that also came in Cc, the same mail on two accounts) must
    not take over the record of the copy Plauna filed, and neither must a stale view of the folder while
-   the other path has just moved the e-mail. Without a Message-ID nothing can be searched. Best effort."
-  [{:keys [db client]} message-id connection-id folder-name]
+   the other path has just moved the e-mail. Without a Message-ID nothing can be searched. state is
+   what fetch-email-category-state returned for the stored e-mail. Best effort."
+  [{:keys [db client]} message-id state connection-id folder-name]
   (try
-    (let [{:keys [folder] :as state} (int/fetch-email-category-state db message-id)
+    (let [{:keys [folder]} state
           recorded-account (or (:connection-id state) connection-id)]
-      (when (and (some? state) (some? folder-name) (not= folder-name folder)
+      (when (and (some? folder-name) (not= folder-name folder)
                  (not (core-email/synthetic-message-id? message-id))
                  (or (nil? folder)
                      (false? (int/email-in-folder? client recorded-account folder message-id))))
@@ -1177,10 +1076,10 @@
 (defn- incoming-email-workflow*
   [email-message connection-id folder {:keys [move? assigned-category assigned-category-id relocate?]} {:keys [analyzer db] :as context}]
   (let [message-id (-> email-message :email :header :message-id)]
-    (if (int/email-exists? db message-id)
+    (if-let [state (int/fetch-email-category-state db message-id)]
       (do (t/log! :info ["Email" message-id "already in database — skipping re-categorization"])
           (when (and relocate? (instance? Folder folder))
-            (relocate-known-email! context message-id connection-id (.getFullName ^Folder folder)))
+            (relocate-known-email! context message-id state connection-id (.getFullName ^Folder folder)))
           {:status :skipped})
       (if (some? assigned-category)
         (let [language-result (int/detect-language analyzer (:email email-message))
@@ -1324,11 +1223,11 @@
    manual change: confidence 1, the retention starts now, the location becomes the folder it was found
    in. With move? it goes to the category's folder (and gets its flag there); otherwise it stays where it
    is, and its flag is set only when that is the category's own folder (see :flag-jobs, applied after
-   the run). Returns :recategorized, or nil when it has that category already."
-  [client n folder-name folder options {:keys [db] :as context} connection-id message-id]
+   the run). state is what fetch-email-category-state returned for it. Returns :recategorized, or nil
+   when it has that category already."
+  [client n folder-name folder options {:keys [db] :as context} connection-id message-id state]
   (let [category-id (:assigned-category-id options)
-        category (:assigned-category options)
-        state (int/fetch-email-category-state db message-id)]
+        category (:assigned-category options)]
     (when (not= category-id (:category-id state))
       (int/update-email-category db message-id category-id 1.0)
       (when (some? connection-id) (int/update-email-connection db message-id connection-id))
@@ -1350,18 +1249,19 @@
   [client n folder-name folder options {:keys [db] :as context} messages-result]
   (let [connection-id (:connection-id messages-result)]
     (try
-      (let [known-message-id (int/nth-message-id-from-folder client n folder)]
-        (if (and (some? known-message-id) (int/email-exists? db known-message-id))
+      (let [known-message-id (int/nth-message-id-from-folder client n folder)
+            ;; One lookup tells whether the e-mail is stored, where, and with which category.
+            state (some->> known-message-id (int/fetch-email-category-state db))]
+        (if (some? state)
           (or
            (when (and (:recategorize-known? options) (some? (:assigned-category-id options)))
-             (recategorize-known-email! client n folder-name folder options context connection-id known-message-id))
-           (let [location (try (int/fetch-email-location db known-message-id) (catch Throwable _ nil))
-                ;; Stored from THIS folder by an earlier run (still here until moved), or a duplicate of an
-                ;; e-mail that was stored from another folder or account.
-                outcome (if (= folder-name (:folder location)) :skipped-here :skipped-elsewhere)]
+             (recategorize-known-email! client n folder-name folder options context connection-id known-message-id state))
+           (let [;; Stored from THIS folder by an earlier run (still here until moved), or a duplicate of an
+                 ;; e-mail that was stored from another folder or account.
+                 outcome (if (= folder-name (:folder state)) :skipped-here :skipped-elsewhere)]
             (t/log! :debug ["Email number" n "(" known-message-id ") already in database — skipping (" (name outcome) ")"])
             (when (and (:relocate? options) (= :skipped-elsewhere outcome))
-              (relocate-known-email! context known-message-id connection-id folder-name))
+              (relocate-known-email! context known-message-id state connection-id folder-name))
             (resolve-parse-failures-safely! db connection-id folder-name nil known-message-id (:known-failures options))
             outcome))
           (let [email-message (int/nth-email-from-folder client n folder)
@@ -1394,7 +1294,7 @@
                 (resolve-parse-failures-safely! db connection-id folder-name uid nil (:known-failures options))
                 :gone)
 
-            (and (some? message-id) (int/email-exists? db message-id))
+            (some? (some->> message-id (int/fetch-email-category-state db)))
             (do (resolve-parse-failures-safely! db connection-id folder-name uid message-id (:known-failures options))
                 :skipped)
 
@@ -1442,10 +1342,8 @@
                      (fn []
                        (let [result (try
                                       (reduce (fn [summary failure]
-                                                (if @bulk-work-stopped
-                                                  (reduced (assoc summary :aborted "stopped because Plauna is pausing for the switch to MariaDB"))
-                                                  (let [outcome (retry-one-failure! client db folder folder-name connection-id options failure context)]
-                                                    (-> summary (update outcome inc) (update :examined inc)))))
+                                                (let [outcome (retry-one-failure! client db folder folder-name connection-id options failure context)]
+                                                  (-> summary (update outcome inc) (update :examined inc))))
                                               base
                                               failures)
                                       (finally (int/close-folder-for-bulk-read client bulk)))]
@@ -1454,8 +1352,7 @@
     (count failures)))
 
 (def ^:private batch-move-chunk-size
-  "E-mails per database fetch and per IMAP move call: small enough for SQLite's bind-variable limit
-   (999 on older builds), large enough to keep the round trips few."
+  "E-mails per database fetch and per IMAP move call: the progress is reported after each."
   200)
 
 (defn move-emails-to-category-folders!
@@ -1468,7 +1365,6 @@
   (let [chunks (partition-all batch-move-chunk-size message-ids)
         summary (atom (merge {:total 0 :uncategorized 0 :moved 0 :in-place 0 :not-found 0 :failed 0} base-summary))]
     (doseq [chunk chunks
-            :while (not @bulk-work-stopped)
             :let [emails (int/fetch-emails db {:entity :enriched-email :strict true :with-bodies false}
                                            {:where [:in :headers.message-id (vec chunk)]})
                   categorized (filter #(some? (-> % :metadata :category)) emails)
@@ -1549,9 +1445,6 @@
       (cond
         (empty? remaining-numbers)
         (assoc summary :remaining 0)
-
-        @bulk-work-stopped
-        (assoc summary :remaining (count remaining-numbers) :aborted "stopped because Plauna is pausing for the switch to MariaDB")
 
         (and (some? batch-size) (>= (:processed summary) batch-size))
         (assoc summary :remaining (count remaining-numbers))

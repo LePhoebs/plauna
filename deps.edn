@@ -55,7 +55,6 @@
         org.jsoup/jsoup {:mvn/version "1.23.2"}
         org.mariadb.jdbc/mariadb-java-client {:mvn/version "4.0.0"}
         com.zaxxer/HikariCP {:mvn/version "7.1.0"}
-        org.xerial/sqlite-jdbc {:mvn/version "3.53.4.0"}
         ring/ring-core {:mvn/version "1.15.6"}
         ring/ring-jetty-adapter {:exclusions [org.eclipse.jetty/jetty-server] :mvn/version "1.15.6"}
         selmer/selmer {:mvn/version "1.13.5"}

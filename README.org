@@ -58,7 +58,7 @@ You can parse your e-mails from mbox files or directly by connecting to your IMA
 
 - Automatic catch-up on reconnect: because live monitoring relies on IMAP IDLE (which only pushes mail that arrives while connected), every time a connection is (re)established - at startup, after a manual reconnect, or after the health check restores a dropped connection - Plauna re-reads the most recent messages in the monitored folder to save and categorize anything that arrived while it was offline. Already-stored e-mails are skipped, so nothing is duplicated. For a gap larger than that window, use the manual folder Parse.
 
-- SQLite and MariaDB support. MariaDB installations use an automatically managed FULLTEXT index for fast body searches, with correct fallbacks for short words and stopwords.
+- MariaDB as the database, with an automatically managed FULLTEXT index for fast body searches and correct fallbacks for short words and stopwords. Plauna no longer supports SQLite.
 
 - Excel-style, faceted filters for subject, sender, recipient and category, plus body search and an inclusive date range. Active filters remain visible and can be removed individually.
 
@@ -93,9 +93,9 @@ To explicitly build an x86-64 image on another architecture, add =--platform lin
 docker build --platform linux/amd64 -t plauna:local .
 #+end_src
 
-The multi-stage Dockerfile builds the web assets, runs the complete test suite and creates the standalone application jar before producing the runtime image.
+The multi-stage Dockerfile builds the web assets, runs the complete test suite against a throwaway MariaDB server and creates the standalone application jar before producing the runtime image. To run the tests on your own machine, install MariaDB (on macOS =brew install mariadb=; no running service is needed) and start =scripts/test-with-mariadb.sh=: it starts a MariaDB server of its own in a temporary folder, runs =clojure -M:test= against it and removes it afterwards.
 
-Persist =/var/lib/plauna= as a Docker volume. It contains the SQLite database when SQLite is used, =settings.json=, =db-config.edn= and the training/model files. MariaDB stores the e-mail database itself outside this volume, but the settings and model files still need it.
+Persist =/var/lib/plauna= as a Docker volume. It contains =settings.json=, =db-config.edn= and the training/model files. The e-mail database itself lives in MariaDB, outside this volume.
 
 ** Build from source
 
@@ -125,7 +125,7 @@ The Docker image runs Plauna as the unprivileged =plauna= user.
 
 The following runtime values cannot be changed from within Plauna:
 
-- The data folder, where the SQLite database (when used), settings and training/model files live. It defaults to =/var/lib/plauna=.
+- The data folder, where the settings and training/model files live. It defaults to =/var/lib/plauna=.
 - The server port. It defaults to =8080=.
 - An optional application configuration file.
 
@@ -410,7 +410,7 @@ When you start Plauna, it starts a web server on the port which you specified (d
 
    Plauna stores two senders, for e-mails read over IMAP as for an mbox import: the =Sender= header (else the first From address), and every =From= address. The list and the details page show the From address where it is stored, else the sender; the details page adds "Sent by" when the Sender differs. The From filter finds an e-mail by either address. A text part that declares no character set (or US-ASCII) but contains umlauts is read as UTF-8 when it is valid UTF-8 and as Windows-1252 otherwise, so the umlauts survive.
 
-   A Message-ID with characters outside ASCII (internationalized mail) is stored as =?UTF-8?B?…?=, the Base64 of its UTF-8 bytes, because MariaDB keeps Message-IDs in ASCII columns. Plauna turns it back when it searches the mail server and on the details page; ids in plain ASCII - practically all - are stored unchanged. Copying a SQLite database to MariaDB converts such ids the same way.
+   A Message-ID with characters outside ASCII (internationalized mail) is stored as =?UTF-8?B?…?=, the Base64 of its UTF-8 bytes, because MariaDB keeps Message-IDs in ASCII columns. Plauna turns it back when it searches the mail server and on the details page; ids in plain ASCII - practically all - are stored unchanged.
 
    A message without a Message-ID header (some newsletters and automatic notifications) gets a stable substitute id derived from its date, sender and subject, so it can be stored and is recognised as already stored on later runs - the same id whether it is read from IMAP or an mbox file, unless the message also has a =Sender= header that differs from =From= (IMAP derives the id from the sender, the mbox import from From).
 
@@ -556,7 +556,7 @@ To give several e-mails the same category at once, tick them in the first column
 
 All filters combine with AND: for example, you can search body text, pick two senders, restrict the list to a category and add a date range at the same time. Active filters are shown as removable chips next to the views. Above and below the list Plauna shows which e-mails of how many are on the page, with buttons for the first, previous, next and last page; the complete filter state is preserved as you page through the results. The number of e-mails shown per page can be set below the list from 1 to 500 (default 20).
 
-On MariaDB, body search requires every entered word, supports prefix matching and accepts quoted phrases such as ="annual invoice"=. It uses the FULLTEXT index where possible; short terms, stopwords and punctuation-only searches transparently fall back to literal matching so they still return correct results. A short word, a stopword or a phrase containing one is matched literally as typed, punctuation included, so ="Nr. 5"= or =e-mail= find exactly that text. SQLite treats the complete input as a literal substring (double quotes are ignored) and is slower on large mailboxes. It scans the e-mail bodies once per page load, limited to the selected date range, and the list, its count and the categories share that result.
+Body search requires every entered word, supports prefix matching and accepts quoted phrases such as ="annual invoice"=. It uses the FULLTEXT index where possible; short terms, stopwords and punctuation-only searches transparently fall back to literal matching so they still return correct results. A short word, a stopword or a phrase containing one is matched literally as typed, punctuation included, so ="Nr. 5"= or =e-mail= find exactly that text.
 
 *** Data Training
 
@@ -587,7 +587,7 @@ After training the selected model on the categories you created, Plauna categori
 
 * MariaDB
 
-By default Plauna stores everything in a local SQLite file. For larger installations or heavy concurrent use (for example bulk categorization while browsing), MariaDB avoids SQLite's single-writer bottleneck and adds indexed FULLTEXT body search.
+Plauna stores its e-mails, categories and connections in MariaDB. Earlier versions could use a local SQLite file; that support, including the web migration from SQLite, was removed in December 2026. A configuration that still sets =PLAUNA_DB_TYPE=sqlite= or =:type :sqlite= stops the start with that message.
 
 ** Setting up MariaDB
 
@@ -596,7 +596,6 @@ Provide a MariaDB 10.6+ database and a user with full privileges on it, then tel
 *** Via environment variables (recommended for Docker)
 
 #+begin_src
-PLAUNA_DB_TYPE=mariadb
 PLAUNA_DB_HOST=db          # hostname or IP of the MariaDB server
 PLAUNA_DB_PORT=3306        # default 3306
 PLAUNA_DB_NAME=plauna
@@ -616,7 +615,6 @@ services:
     ports: ["8080:8080"]
     environment:
       PLAUNA_PASSWORD: your-ui-password
-      PLAUNA_DB_TYPE: mariadb
       PLAUNA_DB_HOST: db
       PLAUNA_DB_NAME: plauna
       PLAUNA_DB_USER: plauna
@@ -649,30 +647,20 @@ volumes:
 
 Place the Compose file in the repository root and start it with =docker compose up --build -d=. The =--build= flag ensures that the Plauna image is created locally from the current source tree.
 
-The health check prevents Plauna from starting before MariaDB is ready. Without it Plauna still works: when the configured MariaDB server cannot be reached during startup (for example because both containers start at the same time after a NAS reboot), Plauna waits and retries with a growing pause of up to 30 seconds, logging every attempt, and only starts once the database answers. It never falls back to SQLite, which would silently show an old or empty data set. Set =PLAUNA_DB_STARTUP_TIMEOUT= to stop waiting after that many seconds; Plauna then exits with status 1 so a container restart policy can start it again.
+The health check prevents Plauna from starting before MariaDB is ready. Without it Plauna still works: when the configured MariaDB server cannot be reached during startup (for example because both containers start at the same time after a NAS reboot), Plauna waits and retries with a growing pause of up to 30 seconds, logging every attempt, and only starts once the database answers. Set =PLAUNA_DB_STARTUP_TIMEOUT= to stop waiting after that many seconds; Plauna then exits with status 1 so a container restart policy can start it again.
 
 =PLAUNA_DB_SSL_MODE= (or =:ssl-mode= in =db-config.edn=) sets the MariaDB driver's =sslMode=. It defaults to =disable=: an unencrypted connection, which is what Plauna always used and what a MariaDB container on the same Docker network needs no setup for. Use =trust= to encrypt without checking the certificate, or =verify-ca= / =verify-full= to encrypt and verify it (MariaDB 11.4 and newer can be verified without a CA, through the password, when the user has one). The value is passed to the driver unchanged; an unknown value makes the connection fail at startup.
 
 *** Via the web UI
 
-If you are already running Plauna on SQLite and want to switch:
-
-1. Go to "System" → "Database".
-2. Fill in the MariaDB connection details and click *Test Connection* to verify.
-3. Click *Save Configuration* to save the migration target in =db-config.edn=. Plauna continues to use SQLite across restarts.
-4. Click *Start Migration*. Plauna copies the data and verifies the row counts of every table. After the MariaDB transaction commits, Plauna saves that exact target as the database for the next start.
-5. Once the page confirms the verified copy, restart Plauna to use MariaDB.
-6. Optional: once Plauna runs on MariaDB, the "Database" page shows the SQLite file left behind, its size and a comparison of connections, e-mails and categories in SQLite and MariaDB. After checking that everything arrived, enter =Delete SQLite= to delete the file (including its WAL files). Plauna never reads it again, and deleting it cannot be undone. The option only appears while MariaDB is the active database.
+"System" → "Database" shows the active connection and lets you change it: fill in the details, check them with *Test Connection* and save them with *Save Configuration*. They are stored in =db-config.edn= in the data folder and take effect at the next start; =PLAUNA_DB_*= environment variables take precedence over the file.
 
 On the first start after upgrading to a version with FULLTEXT support, Flyway creates =idx_bodies_content_fulltext= on =bodies(content)= automatically. Creating the first FULLTEXT index can rebuild a large existing =bodies= table once, so that startup may take longer than usual. No separate search service or manually maintained index is required.
 
 *** Notes
 
-- Environment variables override direct database configuration. A web migration selects SQLite while the target is staged and uses the saved, verified destination after publication.
-- If the selected MariaDB server is unreachable at startup, Plauna waits and retries until it answers or until its startup timeout expires. An unreadable configuration or an invalid database type stops startup.
-- The migration requires an empty target across all Plauna tables. Flyway prepares the schema before the copy. Rows of the SQLite file that point at a deleted row (left behind by deleting a category, account or OAuth provider before July 2026, when SQLite did not yet enforce these references) are repaired first, as the schema prescribes: an e-mail of a deleted category loses the category, the tokens of a deleted account are deleted. The log names how many rows were repaired per table. Body rows stored before Plauna fitted them to MariaDB's columns are fitted during the copy. The data copy runs in one InnoDB transaction and is rolled back if a row is rejected or a table's row count differs.
-- Before copying, Plauna blocks new requests that can access SQLite and waits for admitted requests to finish. It stops the schedulers and IMAP monitors, drains background work and waits for the event bus to confirm its pending writes. During the migration the database page, login and static files remain available. If Plauna cannot drain its writers, the copy stops and a restart resumes work on SQLite.
-- A restart during the copy uses SQLite. MariaDB rolls back the incomplete transaction, and the migration can be started again. If Plauna stops after MariaDB commits but before the verified target has been saved, SQLite still starts and the next copy requires an empty target. The SQLite file is retained after the switch.
+- Environment variables override =db-config.edn=.
+- If the MariaDB server is unreachable at startup, Plauna waits and retries until it answers or until its startup timeout expires. An unreadable configuration, or one that still asks for SQLite, stops startup.
 - Plauna reads MariaDB's effective =innodb_ft_min_token_size=. Terms below that limit and words on the default InnoDB stopword list use a literal fallback, preserving correct search results.
 
 * Debugging

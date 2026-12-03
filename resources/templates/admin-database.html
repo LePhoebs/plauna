@@ -19,29 +19,15 @@
 
 <div class="flex flex-col gap-4 max-w-3xl">
 
-  <!-- Current status -->
   <div class="card bg-base-100 border border-base-300">
     <div class="card-body">
       <h2 class="card-title text-base">{% t database.status %}</h2>
-      <p>{% t database.active %} <strong>{{db-status.type}}</strong>
-        {% if db-status.type = "mariadb" %}
-          &mdash; {{db-status.host}}:{{db-status.port}}/{{db-status.name}} ({% t database.user-is db-status.user %})
-        {% endif %}
+      <p>{% t database.active %} <strong>MariaDB</strong>
+        &mdash; {{saved-config.host}}:{{saved-config.port}}/{{saved-config.name}} ({% t database.user-is saved-config.user %})
       </p>
-      {% if db-status.type = "sqlite" %}
-      <p class="text-sm opacity-70">{% t database.sqlite-path db-status.path %}</p>
-      {% endif %}
     </div>
   </div>
 
-  {% if migration-ready? %}
-  <p class="alert alert-success" role="status">{% t database.migration-ready %}</p>
-  {% elif migration-staged? %}
-  <p class="alert alert-info" role="status">{% t database.migration-staged %}</p>
-  {% endif %}
-
-  <!-- Configure MariaDB -->
-  {% if not migration-ready? %}
   <div class="card bg-base-100 border border-base-300">
     <div class="card-body">
       <h2 class="card-title text-base">{% t database.configure %}</h2>
@@ -74,77 +60,6 @@
       </form>
     </div>
   </div>
-
-  {% endif %}
-
-  <!-- Migration -->
-  {% if any migration-available? migration-counts %}
-  <div class="card bg-base-100 border border-base-300">
-    <div class="card-body">
-      <h2 class="card-title text-base">{% t database.migrate %}</h2>
-      <p class="mb-3 text-sm opacity-80">{% t database.migrate-help %}</p>
-      {% if migration-available? %}
-      <form action="/admin/database/migrate" method="post">
-        <button class="btn btn-warning btn-sm" type="submit" data-confirm="{% t database.migrate-confirm %}"
-                onclick="return confirm(this.dataset.confirm)" {% if not migration-staged? %}disabled{% endif %}>
-          {% t database.migrate-start %}
-        </button>
-      </form>
-      {% endif %}
-
-      {% if migration-counts %}
-      <div class="mt-4">
-        <p class="font-semibold">{% t database.row-counts %}</p>
-        <ul class="list-disc ml-5 text-sm">
-          {% for entry in migration-counts %}
-          <li>{{entry.table}}: {% t database.inserted entry.inserted %}
-            ({% t database.source-rows entry.total %})</li>
-          {% endfor %}
-        </ul>
-      </div>
-      {% endif %}
-    </div>
-  </div>
-
-  {% endif %}
-
-  {% if old-sqlite %}
-  <!-- Old SQLite file -->
-  <div class="card bg-base-100 border border-warning">
-    <div class="card-body">
-      <h2 class="card-title text-base">{% t database.old %}</h2>
-      <p class="mb-3 text-sm opacity-80">{% t database.old-help old-sqlite.path old-sqlite.size %}</p>
-      <table class="table table-sm w-auto mb-3">
-        <thead>
-          <tr><th></th><th class="text-right">{% t database.sqlite-old %}</th><th class="text-right">{% t database.mariadb-active %}</th></tr>
-        </thead>
-        <tbody>
-          {% for row in old-sqlite.counts %}
-          <tr>
-            <td>{{row.label}}</td>
-            <td class="text-right">{{row.sqlite}}</td>
-            <td class="text-right">{{row.mariadb}}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-      <form action="/admin/database/delete-sqlite" method="post" class="flex flex-col gap-3 max-w-md">
-        <fieldset class="fieldset">
-          <legend class="fieldset-legend">{% t database.delete-confirm sqlite-delete-confirmation %}</legend>
-          <input id="sqlite-delete-confirmation" class="input" type="text" name="confirmation" autocomplete="off" />
-        </fieldset>
-        <div>
-          <button id="sqlite-delete-submit" class="btn btn-error btn-sm" type="submit" disabled>{% t database.delete %}</button>
-        </div>
-      </form>
-      <script>
-        document.getElementById('sqlite-delete-confirmation').addEventListener('input', (e) => {
-          document.getElementById('sqlite-delete-submit').disabled = e.target.value.trim() !== {{sqlite-delete-confirmation|js}};
-        });
-      </script>
-    </div>
-  </div>
-  {% endif %}
 
 </div>
 

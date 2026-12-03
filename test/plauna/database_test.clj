@@ -2,11 +2,13 @@
   (:require [clojure.test :refer :all]
             [clojure.core.async :as async]
             [next.jdbc]
+            [honey.sql]
             [plauna.database :as db]
             [plauna.application :as app]
             [plauna.analysis :as analysis]
             [plauna.preferences :as preferences]
             [plauna.server :as server]
+            [plauna.test-db :as test-db]
             [taoensso.telemere :as t]
             [plauna.files :as files]))
 
@@ -14,13 +16,17 @@
 
 (defn setup-clean-db [f]
   (swap! files/plauna-config (fn [_] {:data-folder "tmp/"}))
-  (files/check-and-create-database-file)
-  (db/create-db)
   (alter-var-root #'db/batch-size (fn [_] 2))
-  (f)
-  (files/delete-database-file))
+  (test-db/with-fresh-db f))
 
 (use-fixtures :once setup-clean-db)
+
+(defn- scores-of
+  "The stored model scores of one e-mail as {category-id confidence}."
+  [message-id]
+  (into {} (map (juxt :category_id :confidence))
+        (next.jdbc/execute! (db/ds) ["SELECT category_id, confidence FROM category_scores WHERE message_id = ?" message-id]
+                            db/builder-function)))
 
 (defn- ensure-category
   "Create (or reuse) a category and return its id: metadata.category is a real foreign key, so
@@ -30,25 +36,13 @@
       (do (db/create-category category-name)
           (:id (db/category-by-name category-name)))))
 
-(deftest convert-to-count-ignores-subquery-select-from
-  ;; A WHERE EXISTS (SELECT ... FROM ...) subquery (e.g. the "From" e-mail filter) has its own
-  ;; "SELECT ... FROM" later in the SQL string. convert-to-count must rewrite only the outer
-  ;; projection; rewriting the subquery's too leaves a second "%s" with no argument to fill it,
-  ;; which throws a MissingFormatArgumentException at query time.
-  (let [sql-result ["SELECT headers.message_id, subject FROM headers WHERE EXISTS (SELECT 1 FROM communications WHERE communications.message_id = headers.message_id) ORDER BY headers.date DESC" "param1"]
-        [count-sql & params] (db/convert-to-count sql-result :enriched-email)]
-    (is (= "SELECT COUNT(headers.message_id) as count FROM headers WHERE EXISTS (SELECT 1 FROM communications WHERE communications.message_id = headers.message_id)" count-sql))
-    (is (= ["param1"] params))))
-
-(deftest save-email-batch
-  (let [example {:type :parsed-email :payload {:header {:message-id "test" :date 0 :subject "Test" :in-reply-to nil :mime-type "text/plain"} :body [{:message-id "test" :mime-type "text/plain" :charset "fake" :transfer-encoding "fake" :content "Test" :sanitized-content "Test"}] :participants [{:type :sender :message-id "test" :name "fake" :address "fake" :contact-key "fake"} {:type :receiver :message-id "test" :name "fake" :address "fake" :contact-key "fake"}]}}
-        to-insert (repeatedly 6 (fn [] example))
-        test-channel (async/chan)
-        test-publisher (async/pub test-channel :type)]
-    (db/database-event-loop test-publisher)
-    (doseq [test-event to-insert] (async/>!! test-channel test-event))
-    (Thread/sleep 1000)
-    (async/close! test-channel)))
+(deftest the-count-query-drops-order-and-limit-but-keeps-subqueries
+  (let [[count-sql & params] (honey.sql/format (db/count-query {:strict false}
+                                                               {:where [:exists {:select [:communications.id] :from [:communications]
+                                                                                 :where [:= :communications.message-id "m"]}]
+                                                                :order-by [[:date :desc]] :limit 10 :offset 20}))]
+    (is (= "SELECT COUNT(headers.message_id) AS count FROM headers LEFT JOIN metadata ON headers.message_id = metadata.message_id WHERE EXISTS (SELECT communications.id FROM communications WHERE communications.message_id = ?)" count-sql))
+    (is (= ["m"] params))))
 
 (deftest database-event-loop-flushes-a-partial-buffer-when-input-closes
   (let [event {:type :parsed-email
@@ -66,25 +60,12 @@
                (mapv #(get-in % [:headers 0 :message-id]) @saved))))))
   "Shutdown waits for JDBC work on its dedicated thread and saves the final partial batch")
 
-(deftest enriched-email-simple
-  (let [sql (db/data->sql {:entity :enriched-email :strict false})]
-    (is (=  "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers LEFT JOIN metadata ON headers.message_id = metadata.message_id"
-            (first sql)))))
-
-(deftest enriched-email-simple-2
-  (let [sql (db/data->sql {:entity :enriched-email :strict true})]
-    (is (=  "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers INNER JOIN metadata ON headers.message_id = metadata.message_id"
-            (first sql)))))
-
-(deftest enriched-email-simple-3
-  (let [sql (db/data->sql {:entity :enriched-email :strict true} {:where [:= :message-id "123"]})]
-    (is (=  "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers INNER JOIN metadata ON headers.message_id = metadata.message_id WHERE headers.message_id = ?"
-            (first sql)))))
-
-(deftest enriched-email-simple-4
-  (let [sql (db/data->sql {:entity :enriched-email :strict true} {:where [:and [:= :message-id "123"] [:<> :language nil] [:<> :category nil]]})]
-    (is (= "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers INNER JOIN metadata ON headers.message_id = metadata.message_id WHERE (headers.message_id = ?) AND (metadata.language IS NOT NULL) AND (metadata.category IS NOT NULL)"
-           (first sql)))))
+(deftest the-email-query-joins-metadata-and-maps-short-keys
+  (is (= "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers LEFT JOIN metadata ON headers.message_id = metadata.message_id"
+         (first (honey.sql/format (db/email-query {:strict false} {}))))
+      "Without :strict, e-mails without metadata are included")
+  (is (= "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers INNER JOIN metadata ON headers.message_id = metadata.message_id WHERE (headers.message_id = ?) AND (metadata.language IS NOT NULL) AND (metadata.category IS NOT NULL)"
+         (first (honey.sql/format (db/email-query {:strict true} {:where [:and [:= :message-id "123"] [:<> :language nil] [:<> :category nil]]}))))))
 
 (deftest email-folder-round-trip
   (db/save-headers [{:mime-type "text/plain" :subject "f" :message-id "folder-rt" :date 0 :in-reply-to nil}])
@@ -99,7 +80,7 @@
                      {:mime-type "text/plain" :subject "Unique Subject B" :message-id "subj-3" :date 0 :in-reply-to nil}
                      {:mime-type "text/plain" :subject "" :message-id "subj-4" :date 0 :in-reply-to nil}
                      {:mime-type "text/plain" :subject nil :message-id "subj-5" :date 0 :in-reply-to nil}])
-  (let [subjects (set (map :subject (db/distinct-subjects)))]
+  (let [subjects (set (map :subject (db/distinct-subjects nil)))]
     (is (contains? subjects "Unique Subject A"))
     (is (contains? subjects "Unique Subject B"))
     (is (not (contains? subjects "")) "A blank subject is excluded")
@@ -111,8 +92,8 @@
                       {:contact-key "recipient-key" :name "Bob" :address "bob@example.com"}])
   (db/save-communications [{:message-id "contact-msg" :contact-key "sender-key" :type :sender}
                             {:message-id "contact-msg" :contact-key "recipient-key" :type :receiver}])
-  (let [sender-keys (set (map :contact_key (db/distinct-senders)))
-        recipient-keys (set (map :contact_key (db/distinct-recipients)))]
+  (let [sender-keys (set (map :contact_key (db/distinct-senders nil)))
+        recipient-keys (set (map :contact_key (db/distinct-recipients nil)))]
     (is (contains? sender-keys "sender-key"))
     (is (not (contains? sender-keys "recipient-key")) "A receiver is not listed as a sender")
     (is (contains? recipient-keys "recipient-key"))
@@ -167,7 +148,7 @@
     (is (= [{:contact_key "cap-z" :name "Z" :address "zzz-cap@example.com"}]
            (db/distinct-senders [:and scope [:or [:> [:instr [:lower :contacts.address] "zzz"] 0]
                                                  [:> [:instr [:lower :contacts.name] "zzz"] 0]]]))
-        "The rows hold only the contact columns, and the checklist search condition works on SQLite")))
+        "The rows hold only the contact columns, and the checklist search condition works")))
 
 (deftest distinct-header-categories-returns-reachable-categories
   (db/save-headers [{:mime-type "text/plain" :subject "s" :message-id "facet-cat-1" :date 0 :in-reply-to nil}
@@ -208,7 +189,7 @@
   (is (empty? (db/parse-batches-for-connection "other-conn" 10)))
   ;; The e-mail list's batch filter is a subquery on parse_batch_emails.
   (is (= ["batch-mail-1" "batch-mail-2"]
-         (sort (map :message-id (db/fetch-headers {:entity :enriched-email :strict false}
+         (sort (map #(-> % :header :message-id) (db/fetch-data {:entity :enriched-email :strict false :with-bodies false}
                                                    {:where [:in :headers.message-id {:select [:parse-batch-emails.message-id]
                                                                                      :from [:parse-batch-emails]
                                                                                      :where [:= :parse-batch-emails.batch-id "batch-1"]}]}))))))
@@ -371,17 +352,6 @@
 
 (deftest unknown-connection-id-yields-nil
   (is (nil? (db/get-connection "no-such-connection"))))
-
-(deftest content-search-ids-are-resolved-literally
-  (db/save-emails-in-buffer
-   (db/add-to-buffer {:header {:message-id "search-1" :subject "s" :date 1 :mime-type "text/plain" :in-reply-to nil}
-                      :body [{:message-id "search-1" :mime-type "text/plain" :charset "utf-8" :transfer-encoding nil
-                              :content "the needle_in a haystack" :filename nil :content-disposition nil}]
-                      :participants []}
-                     (db/empty-buffer)))
-  (is (= ["search-1"] (db/content-match-message-ids "needle_in")))
-  (is (= [] (db/content-match-message-ids "needle%in")) "LIKE wildcards in the search text are literal")
-  "The one-time body search resolution finds exactly the bodies containing the text")
 
 (deftest retry-until-connected-waits-for-the-database
   (let [calls (atom 0)
@@ -571,7 +541,7 @@
     (db/update-metadata-category "arc-move" other 1.0)
     (is (nil? (:archived-at (next.jdbc/execute-one! (db/ds) ["SELECT archived_at FROM metadata WHERE message_id = 'arc-move'"] db/builder-function-kebab))))
     (db/mark-email-archived! "arc-move" "Temporary")
-    (db/category-changed! "arc-move")
+    (db/save-metadata! "arc-move" cat 1.0 "eng" 0.9 true)
     (is (nil? (:archived-at (next.jdbc/execute-one! (db/ds) ["SELECT archived_at FROM metadata WHERE message_id = 'arc-move'"] db/builder-function-kebab))))))
 
 (deftest metadata-only-saves-write-only-the-language
@@ -645,7 +615,7 @@
     (db/update-metadata-category "sg-in-2" temporary 0.6)
     (db/update-metadata-category "sg-domain" work 1.0)
     (let [listed (fn [method]
-                   (->> (app/fetch-emails {:db (db/->SqliteDB) :time-zone "UTC"}
+                   (->> (app/fetch-emails {:db (db/->MariaDB) :time-zone "UTC"}
                                           {:filter "all" :page 1 :size 100 :suggest-category (str temporary) :suggest-by method})
                         :data
                         (map #(-> % :header :message-id))
@@ -664,14 +634,13 @@
     (db/save-headers [(mail "ms-high" 100) (mail "ms-mid" 300) (mail "ms-low" 200) (mail "ms-in" 400) (mail "ms-unscored" 500)])
     (db/update-metadata-category "ms-in" temporary 1.0)
     (db/update-metadata-category "ms-mid" other 0.7)
-    (db/save-category-scores! [["ms-high" temporary 0.9] ["ms-high" other 0.1]
-                               ["ms-mid" temporary 0.6] ["ms-mid" other 0.4]
-                               ["ms-low" temporary 0.2] ["ms-low" other 0.8]
-                               ["ms-in" temporary 0.95]])
-    (db/save-category-scores! [["ms-mid" temporary 0.65]])
-    (is (= {temporary 0.65 other 0.4} (db/category-scores-of "ms-mid")) "Saving again replaces a score")
+    (db/replace-category-scores! ["ms-high" "ms-mid" "ms-low" "ms-in"]
+                                 [["ms-high" temporary 0.9] ["ms-high" other 0.1]
+                                  ["ms-mid" temporary 0.65] ["ms-mid" other 0.4]
+                                  ["ms-low" temporary 0.2] ["ms-low" other 0.8]
+                                  ["ms-in" temporary 0.95]])
     (let [listed (fn [min-percent]
-                   (->> (app/fetch-emails {:db (db/->SqliteDB) :time-zone "UTC"}
+                   (->> (app/fetch-emails {:db (db/->MariaDB) :time-zone "UTC"}
                                           {:filter "all" :page 1 :size 100 :suggest-category (str temporary)
                                            :suggest-by "model" :suggest-min min-percent})
                         :data
@@ -680,9 +649,7 @@
       (is (= ["ms-high" "ms-mid"] (listed "50"))
           "Scores from 50 % on, most likely first; the e-mail already in the category is left out")
       (is (= ["ms-high" "ms-mid" "ms-low"] (listed "10")))
-      (is (= ["ms-high" "ms-mid"] (listed "nonsense")) "An invalid minimum falls back to 50 %"))
-    (db/delete-all-category-scores!)
-    (is (= {} (db/category-scores-of "ms-high")))))
+      (is (= ["ms-high" "ms-mid"] (listed "nonsense")) "An invalid minimum falls back to 50 %"))))
 
 (deftest scoring-run-replaces-the-stored-scores-of-e-mails-with-a-language
   (let [temporary (ensure-category "scoring-run-temporary")
@@ -690,7 +657,7 @@
         mail (fn [id] {:mime-type "text/plain" :subject (str "Scoring " id) :message-id id :date 0 :in-reply-to nil})]
     (db/save-headers [(mail "sr-de") (mail "sr-none")])
     (db/update-metadata-language "sr-de" "de" 1.0)
-    (db/save-category-scores! [["sr-none" temporary 0.5]])
+    (db/replace-category-scores! ["sr-none"] [["sr-none" temporary 0.5]])
     (with-redefs [analysis/category-scores-for-tokens-text (fn [tokens language]
                                                              (when (= "de" language)
                                                                [{:id temporary :confidence (if (string? tokens) 0.75 0.0)}]))
@@ -700,21 +667,21 @@
       (let [scored (server/score-all-emails!)]
         (is (pos? scored))
         (is (= [scored true] @recorded) "The run records how many e-mails got scores, and that it finished")
-        (is (= {temporary 0.75} (db/category-scores-of "sr-de")) "Scored from its (cached) classification tokens")
-        (is (= {} (db/category-scores-of "sr-none")) "Scores of an earlier run are dropped")
+        (is (= {temporary 0.75} (scores-of "sr-de")) "Scored from its (cached) classification tokens")
+        (is (= {} (scores-of "sr-none")) "Scores of an earlier run are dropped")
         (is (= (:total @server/scoring-progress) (:done @server/scoring-progress)) "The progress reaches the total")))))
 
 (deftest replacing-scores-skips-vanished-e-mails-and-categories
   (let [kept (ensure-category "replace-scores-kept")
         mail (fn [id] {:mime-type "text/plain" :subject (str "Replace " id) :message-id id :date 0 :in-reply-to nil})]
     (db/save-headers [(mail "rs-a") (mail "rs-b")])
-    (db/save-category-scores! [["rs-a" kept 0.3] ["rs-b" kept 0.4]])
+    (db/replace-category-scores! ["rs-a" "rs-b"] [["rs-a" kept 0.3] ["rs-b" kept 0.4]])
     (db/replace-category-scores! ["rs-a" "rs-gone"] [["rs-a" kept 0.8] ["rs-gone" kept 0.9] ["rs-a" 987654 0.5]])
-    (is (= {kept 0.8} (db/category-scores-of "rs-a"))
+    (is (= {kept 0.8} (scores-of "rs-a"))
         "The page's scores are replaced; a deleted e-mail or category does not fail the page")
-    (is (= {kept 0.4} (db/category-scores-of "rs-b")) "E-mails outside the page keep their scores")
+    (is (= {kept 0.4} (scores-of "rs-b")) "E-mails outside the page keep their scores")
     (db/replace-category-scores! ["rs-b"] [])
-    (is (= {} (db/category-scores-of "rs-b")) "An e-mail that got no scores loses its old ones")))
+    (is (= {} (scores-of "rs-b")) "An e-mail that got no scores loses its old ones")))
 
 (deftest scoring-run-survives-a-failing-page-and-skips-tiny-scores
   (let [temporary (ensure-category "scoring-fail-temporary")
@@ -737,23 +704,19 @@
       (reset! server/scoring-progress {:status :running :done 0 :scored 0 :failed 0 :total 0})
       (server/score-all-emails!)
       (is (true? (second @recorded)))
-      (is (= {} (db/category-scores-of "sf-a")) "Scores below 1 % are not stored"))))
+      (is (= {} (scores-of "sf-a")) "Scores below 1 % are not stored"))))
 
-(deftest body-search-ids-honour-the-date-range-and-survive-a-large-match-set
+(deftest body-search-honours-the-date-range
   (db/save-headers [{:mime-type "text/plain" :subject "s" :message-id "bs-2024" :date 1717200000 :in-reply-to nil}
                     {:mime-type "text/plain" :subject "s" :message-id "bs-2020" :date 1577836800 :in-reply-to nil}])
   (db/save-bodies [{:message-id "bs-2024" :mime-type "text/plain" :content "a zebrafinch here"}
                    {:message-id "bs-2020" :mime-type "text/plain" :content "another zebrafinch"}])
-  (let [in-2024 [:and [:>= :headers.date 1704067200] [:< :headers.date 1735689600]]]
-    (is (= #{"bs-2024" "bs-2020"} (set (db/content-match-message-ids "zebrafinch" nil))))
-    (is (= ["bs-2024"] (db/content-match-message-ids "zebrafinch" in-2024))
-        "The date range narrows the body scan itself"))
-  ;; Over max-inlined-search-ids the ids go to SQLite as one JSON parameter, not a repeated LIKE scan.
-  (with-redefs [app/max-inlined-search-ids 1]
-    (is (= #{"bs-2024" "bs-2020"}
-           (->> (app/fetch-emails {:db (db/->SqliteDB) :db-type :sqlite :time-zone "UTC"}
-                                  {:filter "all" :search-text "zebrafinch" :page 1 :size 100})
-                :data (map #(-> % :header :message-id)) set)))))
+  (let [found (fn [parameters]
+                (->> (app/fetch-emails {:db (db/->MariaDB) :time-zone "UTC" :fulltext-min-token-length (db/fulltext-min-token-length)}
+                                       (merge {:filter "all" :search-text "zebrafinch" :page 1 :size 100} parameters))
+                     :data (map #(-> % :header :message-id)) set))]
+    (is (= #{"bs-2024" "bs-2020"} (found {})))
+    (is (= #{"bs-2024"} (found {:date-from "2024-01-01" :date-to "2024-12-31"})) "The date range narrows the body search")))
 
 (deftest an-e-mail-of-new-years-night-counts-in-the-year-of-plaunas-time-zone
   ;; 2024-12-31 23:30 UTC is 2025-01-01 00:30 in Berlin.
@@ -764,25 +727,8 @@
     (is (= (inc (count-in "UTC" 2025)) (count-in "Europe/Berlin" 2025)))
     (is (= (dec (count-in "UTC" 2024)) (count-in "Europe/Berlin" 2024)))))
 
-(deftest sqlite-schema-changes-run-without-foreign-keys
-  ;; A table rebuild drops the old table; with foreign keys on, that deletes (or cascades into) every
-  ;; row that points at it.
-  (let [urls (atom [])
-        get-datasource next.jdbc/get-datasource
-        this-thread (Thread/currentThread)]
-    ;; Only this thread's calls: background work of other tests may open the database meanwhile.
-    (with-redefs [next.jdbc/get-datasource (fn [spec]
-                                             (when (identical? this-thread (Thread/currentThread))
-                                               (swap! urls conj (:jdbcUrl spec)))
-                                             (get-datasource spec))]
-      (db/flyway))
-    (is (seq @urls))
-    (is (not-any? #(clojure.string/includes? % "foreign_keys") @urls)))
-  (is (clojure.string/includes? (db/sqlite-url) "foreign_keys=true") "Everything else runs with them"))
-
 (deftest caching-tokens-waits-for-another-write-instead-of-failing
-  ;; A transaction that reads before it writes fails at once on SQLite when another connection holds
-  ;; the write lock; one that starts with a write waits for it like any write.
+  ;; The shared lock on the e-mail's header waits for another transaction's write to it.
   (db/save-headers [{:mime-type "text/plain" :subject "busy" :message-id "busy-1" :date 0 :in-reply-to nil}])
   (with-open [^java.sql.Connection other (next.jdbc/get-connection (db/ds))]
     (.setAutoCommit other false)

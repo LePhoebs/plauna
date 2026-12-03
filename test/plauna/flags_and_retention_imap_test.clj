@@ -5,8 +5,8 @@
             [plauna.client :as client]
             [plauna.core.email]
             [plauna.database :as db]
-            [plauna.files :as files]
             [plauna.server :as server]
+            [plauna.test-db :as test-db]
             [taoensso.telemere :as t])
   (:import (com.icegreen.greenmail.util GreenMail ServerSetupTest)
            (jakarta.mail Flags$Flag Folder Message Message$RecipientType Session Store)
@@ -115,8 +115,9 @@
       (finally (.stop greenmail)))))
 
 (deftest removing-a-category-during-retention-keeps-the-email-in-imap
+  (test-db/with-fresh-db
+   (fn []
   (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))
-        database (java.io.File/createTempFile "plauna-retention-" ".db")
         listed (promise)
         resume (promise)
         find-by-id client/find-by-message-id
@@ -127,8 +128,7 @@
     (try
       (.setUser greenmail imap-user "secret")
       (let [{connection-id :id :as config} (connection-config greenmail)]
-        (with-redefs [files/path-to-db-file (constantly (.getPath database))
-                      client/connection-data-from-id (constantly {:config config})
+        (with-redefs [client/connection-data-from-id (constantly {:config config})
                       client/connected? (constantly true)
                       client/find-by-message-id (fn [folder message-id]
                                                   (let [found (find-by-id folder message-id)]
@@ -137,7 +137,6 @@
                                                       (when-not (deref resume 5000 false)
                                                         (throw (ex-info "Retention test did not resume" {}))))
                                                     found))]
-          (db/create-db)
           (db/create-category "parcels" "INBOX" nil nil 1)
           (let [category-id (:id (db/category-by-name "parcels"))]
             (db/save-headers (mapv (fn [id date] {:message-id id :date date}) ids [100 200 300]))
@@ -166,8 +165,7 @@
               (is (nil? (:category-id (db/email-category-state kept)))))
             (is (= #{} (flags-of config "Trash" expired))))))
       (finally
-        (.stop greenmail)
-        (.delete database)))))
+        (.stop greenmail)))))))
 
 (deftest a-non-ascii-message-id-is-stored-in-ascii-and-found-on-the-server
   (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]

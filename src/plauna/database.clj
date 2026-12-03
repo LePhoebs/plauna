@@ -1,18 +1,13 @@
 (ns plauna.database
-  (:require [clojure.java.io]
-            [clojure.walk :refer [postwalk]]
-            [plauna.files :as files]
+  (:require [clojure.walk :refer [postwalk]]
             [plauna.util.async :as async-utils]
-            [plauna.messaging :as messaging]
             [plauna.core.email :as core.email]
             [clojure.string :as string]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :refer [as-unqualified-lower-maps as-unqualified-kebab-maps]]
             [honey.sql :as honey]
-            [honey.sql.helpers :refer [insert-into upsert values on-conflict do-update-set]]
             [next.jdbc.sql.builder :as builder]
             [plauna.util.page :as page]
-            [plauna.util.sql :as sql]
             [taoensso.telemere :as t]
             [plauna.interfaces :as int]
             [clojure.core.async :as async])
@@ -23,18 +18,7 @@
 
 ;; ── Datasource management ──────────────────────────────────────────────────────
 
-(defonce ^:private active-db-type (atom :sqlite))
-
 (defonce ^:private mariadb-pool (atom nil))
-
-(defn sqlite-url
-  ;; foreign_keys is a connection-scoped pragma, and every jdbc/execute! may open a fresh
-  ;; connection — putting it in the URL is the only way it reliably applies everywhere.
-  ([] (sqlite-url true))
-  ([foreign-keys?]
-   (str "jdbc:sqlite:" (files/path-to-db-file)
-        "?busy_timeout=30000&journal_mode=WAL&synchronous=NORMAL"
-        (when foreign-keys? "&foreign_keys=true"))))
 
 (def mariadb-retry-initial-ms
   "Pause after the first failed attempt to reach MariaDB at startup. It doubles after every further
@@ -88,43 +72,37 @@
     ;; The constructor opens a first connection and throws when the server cannot be reached.
     (HikariDataSource. hcfg)))
 
+(defn test-connection
+  "Try to open one connection with cfg (see plauna.db-config/load-config), with its sslMode: a test
+   without it would pass for a config that fails at startup. Returns {:ok true} or {:ok false :error message}."
+  [{:keys [user password] :as cfg}]
+  (try
+    (with-open [conn (jdbc/get-connection {:jdbcUrl (mariadb-jdbc-url cfg) :user user :password (or password "")})]
+      (jdbc/execute-one! conn ["SELECT 1"])
+      {:ok true})
+    (catch Exception e
+      {:ok false :error (.getMessage e)})))
+
 (defn setup-db!
-  "Initialise the datasource for the given db-config map.
-   Must be called once at startup before any other DB function.
-   A configured MariaDB that cannot be reached yet (e.g. its container is still starting after a
-   reboot) is retried until it answers - or until :startup-timeout-seconds, after which this throws.
-   It never falls back to SQLite: that would silently serve an old, unrelated data set."
-  [{:keys [type host port name startup-timeout-seconds] :as cfg}]
-  (reset! active-db-type type)
-  (when (= :mariadb type)
-    (reset! mariadb-pool (retry-until-connected #(open-mariadb-pool cfg) startup-timeout-seconds))
-    (t/log! :info ["Connected to MariaDB at" (str host ":" port "/" name)]))
+  "Open the MariaDB connection pool for the given db-config map. Must be called once at startup
+   before any other DB function. A MariaDB that cannot be reached yet (e.g. its container is still
+   starting after a reboot) is retried until it answers - or until :startup-timeout-seconds, after
+   which this throws."
+  [{:keys [host port name startup-timeout-seconds] :as cfg}]
+  (reset! mariadb-pool (retry-until-connected #(open-mariadb-pool cfg) startup-timeout-seconds))
+  (t/log! :info ["Connected to MariaDB at" (str host ":" port "/" name)])
   cfg)
 
 (defn ds
-  "Return the active datasource (HikariCP pool for MariaDB, JDBC URL for SQLite). With MariaDB active
-   but its pool closed (during shutdown) this throws instead of silently writing to the stale SQLite file."
+  "The MariaDB connection pool. Throws before setup-db! and after close-pool! (during shutdown)."
   []
   (or @mariadb-pool
-      (if (= :mariadb @active-db-type)
-        (throw (IllegalStateException. "The MariaDB connection pool is closed."))
-        (jdbc/get-datasource {:jdbcUrl (sqlite-url)}))))
-
-(defn db-type [] @active-db-type)
+      (throw (IllegalStateException. "The MariaDB connection pool is not open."))))
 
 (defn flyway []
-  (let [location (if (= :mariadb @active-db-type)
-                   "classpath:db/migration/mariadb"
-                   "classpath:db/migration/sqlite")
-        ;; SQLite changes a table by building a new one and dropping the old one. With foreign keys on,
-        ;; DROP TABLE first deletes every row - cascading into bodies, metadata, scores and tokens, or
-        ;; failing on a reference without ON DELETE. The schema changes therefore run without them.
-        datasource (if (and (nil? @mariadb-pool) (not= :mariadb @active-db-type))
-                     (jdbc/get-datasource {:jdbcUrl (sqlite-url false)})
-                     (ds))]
-    (.load (doto (Flyway/configure)
-             (.dataSource datasource)
-             (.locations ^"[Ljava.lang.String;" (into-array String [location]))))))
+  (.load (doto (Flyway/configure)
+           (.dataSource (ds))
+           (.locations ^"[Ljava.lang.String;" (into-array String ["classpath:db/migration/mariadb"])))))
 
 (defn text-charset-problems
   "The text columns ([{:table_name :column_name :character_set_name}]) that cannot hold every character
@@ -154,78 +132,39 @@
       (t/log! {:level :debug :error e} "Could not check the character set of the MariaDB tables."))))
 
 (defn create-db []
-  ;; SQLite pragmas (foreign_keys, WAL, busy_timeout) are set in the JDBC URL — see sqlite-url —
-  ;; because they are connection-scoped and would not carry over to later connections if set here.
   (.migrate ^Flyway (flyway))
-  (when (= :mariadb @active-db-type)
-    (warn-about-mariadb-charset!)))
+  (warn-about-mariadb-charset!))
 
 (def builder-function {:builder-fn as-unqualified-lower-maps})
 
 (def builder-function-kebab {:builder-fn as-unqualified-kebab-maps})
 
-;; ── Dialect helpers ────────────────────────────────────────────────────────────
-
-(defn- mariadb? [] (= :mariadb @active-db-type))
-
 (defn fulltext-min-token-length
   "Read MariaDB's effective InnoDB FULLTEXT token length. The value is server-configurable, so the
-   query planner must not assume the default of three characters. Returns nil for SQLite."
+   query planner must not assume the default of three characters."
   []
-  (when (mariadb?)
-    (try
-      (some-> (jdbc/execute-one! (ds) ["SELECT @@innodb_ft_min_token_size AS min_token_length"]
-                                 builder-function-kebab)
-              :min-token-length
-              long)
-      (catch Exception e
-        (t/log! {:level :warn :error e}
-                "Could not read innodb_ft_min_token_size; using MariaDB's default value 3.")
-        3))))
-
-(defn- sql-now
-  "Current time as a Unix epoch integer, dialect-appropriate."
-  []
-  (if (mariadb?) [:unix_timestamp] [:strftime "%s" "now"]))
+  (try
+    (some-> (jdbc/execute-one! (ds) ["SELECT @@innodb_ft_min_token_size AS min_token_length"]
+                               builder-function-kebab)
+            :min-token-length
+            long)
+    (catch Exception e
+      (t/log! {:level :warn :error e}
+              "Could not read innodb_ft_min_token_size; using MariaDB's default value 3.")
+      3)))
 
 (defn- in-clause-placeholders [n] (string/join ", " (repeat n "?")))
 
 ;; Insert Clauses
 
-(defn insert->insert-ignore [insert-query]
-  (let [sql (first insert-query)]
-    (if (mariadb?)
-      ;; ON DUPLICATE KEY UPDATE col = col is a true no-op: row is unchanged, no other
-      ;; constraints are bypassed, and non-duplicate errors still propagate.
-      (let [first-col (second (re-find #"(?i)INSERT INTO \w+ \((\w+)" sql))]
-        (conj (rest insert-query)
-              (str sql " ON DUPLICATE KEY UPDATE " first-col " = " first-col)))
-      (conj (rest insert-query) (string/replace sql #"INSERT" "INSERT OR IGNORE")))))
-
-(defn insert->insert-update [insert-query]
-  ;; Only used for preferences on SQLite; MariaDB callers use ON DUPLICATE KEY UPDATE directly.
-  (let [insert-part (first insert-query)]
-    (conj (rest insert-query) (string/replace insert-part #"INSERT" "INSERT OR REPLACE"))))
-
-(defn insert->metadata-upsert
-  "SQLite upsert for metadata that updates ONLY the supplied columns on conflict, preserving the rest of
-   the row (e.g. folder, category_modified, language_modified). INSERT OR REPLACE must NOT be used here:
-   it deletes and re-inserts the row, wiping any columns not present in the INSERT."
+(defn insert->insert-ignore
+  "Turn an INSERT into one that skips rows whose key exists. ON DUPLICATE KEY UPDATE col = col is a
+   true no-op, unlike INSERT IGNORE: no other constraint is bypassed, and other errors still propagate."
   [insert-query]
-  (conj (rest insert-query)
-        (str (first insert-query)
-             " ON CONFLICT(message_id) DO UPDATE SET"
-             ;; The right-hand sides see the old row: a re-save with the same category keeps its time.
-             " categorized_at = CASE WHEN metadata.category IS excluded.category THEN metadata.categorized_at ELSE excluded.categorized_at END,"
-             " expired_at = CASE WHEN metadata.category IS excluded.category THEN metadata.expired_at ELSE NULL END,"
-             " archived_at = CASE WHEN metadata.category IS excluded.category THEN metadata.archived_at ELSE NULL END,"
-             " language = excluded.language,"
-             " language_confidence = excluded.language_confidence,"
-             " category = excluded.category,"
-             " category_confidence = excluded.category_confidence,"
-             ;; Never blank a known account with a NULL from a source that does not know it (mbox import,
-             ;; re-enrichment).
-             " connection_id = COALESCE(excluded.connection_id, metadata.connection_id)")))
+  (let [sql (first insert-query)
+        first-col (second (re-find #"(?i)INSERT INTO \w+ \((\w+)" sql))]
+    (conj (rest insert-query)
+          (str sql " ON DUPLICATE KEY UPDATE " first-col " = " first-col))))
 
 (defn email-exists? [message-id]
   (some? (jdbc/execute-one! (ds)
@@ -241,8 +180,7 @@
                     :headers
                     [:mime_type :subject :message_id :date :in_reply_to]
                     (mapv (juxt :mime-type :subject :message-id :date :in-reply-to) headers) {})
-                   (insert->insert-ignore))
-                  {:batch true})))
+                   (insert->insert-ignore)))))
 
 (defn- clip
   "value cut to max-length characters - one less when the cut would split a surrogate pair (an emoji),
@@ -260,8 +198,7 @@
 
 (defn fit-body-row
   "Make a body part fit MariaDB's columns (mime_type ASCII up to 100, charset and transfer_encoding up
-   to 50 characters, the content up to max-body-content-chars), where SQLite would take anything. A
-   malformed Content-Type or a huge text attachment must not cost the whole e-mail: MariaDB rejects the
+   to 50 characters, the content up to max-body-content-chars). A malformed Content-Type or a huge text attachment must not cost the whole e-mail: MariaDB rejects the
    row, and with it the e-mail's batch."
   [body]
   (-> body
@@ -285,8 +222,7 @@
                       :bodies
                       [:content :mime_type :charset :transfer_encoding :message_id :filename :content_disposition]
                       (mapv (juxt :content :mime-type :charset :transfer-encoding :message-id :filename :content-disposition) chunk) {})
-                     (insert->insert-ignore))
-                    {:batch true}))))
+                     (insert->insert-ignore))))))
 
 (defn replace-bodies!
   "Delete the body rows with the given ids and save bodies, in one transaction: a failure in between
@@ -308,8 +244,7 @@
                     :contacts
                     [:contact_key :name :address]
                     (mapv (juxt :contact-key :name :address) contacts) {})
-                   (insert->insert-ignore))
-                  {:batch true})))
+                   (insert->insert-ignore)))))
 
 (defn save-communications
   ([contacts] (save-communications (ds) contacts))
@@ -319,8 +254,7 @@
                         :communications
                         [:message_id :contact_key :type]
                         (mapv (juxt :message-id :contact-key (comp name :type)) contacts) {})
-                       (insert->insert-ignore))
-                  {:batch true})))
+                       (insert->insert-ignore)))))
 
 (declare epoch-seconds)
 
@@ -336,27 +270,19 @@
   ([conn metadata]
    (when (seq metadata)
      (let [now (epoch-seconds)]
-       (if (mariadb?)
-         ;; One multi-row upsert per 200 e-mails instead of one round trip per e-mail. MariaDB applies the
-         ;; assignments left to right: categorized_at and expired_at must compare with the OLD category,
-         ;; so they come before category is overwritten.
-         (doseq [chunk (partition-all 200 metadata)]
-           (jdbc/execute! conn
-             (into [(str "INSERT INTO metadata (message_id, language, language_confidence, category, category_confidence, connection_id, categorized_at) VALUES "
-                         (string/join ", " (repeat (count chunk) "(?, ?, ?, ?, ?, ?, ?)"))
-                         " ON DUPLICATE KEY UPDATE"
-                         " categorized_at = IF(category <=> VALUES(category), categorized_at, VALUES(categorized_at)),"
-                         " expired_at = IF(category <=> VALUES(category), expired_at, NULL),"
-                         " archived_at = IF(category <=> VALUES(category), archived_at, NULL),"
-                         " language = VALUES(language), language_confidence = VALUES(language_confidence), category = VALUES(category), category_confidence = VALUES(category_confidence), connection_id = COALESCE(VALUES(connection_id), connection_id)")]
-                   (mapcat (partial metadata-row now) chunk))))
+       ;; One multi-row upsert per 200 e-mails instead of one round trip per e-mail. MariaDB applies the
+       ;; assignments left to right: categorized_at and expired_at must compare with the OLD category,
+       ;; so they come before category is overwritten.
+       (doseq [chunk (partition-all 200 metadata)]
          (jdbc/execute! conn
-                        (->> (builder/for-insert-multi
-                              :metadata
-                              [:message_id :language :language_confidence :category :category_confidence :connection_id :categorized_at]
-                              (mapv (partial metadata-row now) metadata) {})
-                             (insert->metadata-upsert))
-                        {:batch true}))))))
+           (into [(str "INSERT INTO metadata (message_id, language, language_confidence, category, category_confidence, connection_id, categorized_at) VALUES "
+                       (string/join ", " (repeat (count chunk) "(?, ?, ?, ?, ?, ?, ?)"))
+                       " ON DUPLICATE KEY UPDATE"
+                       " categorized_at = IF(category <=> VALUES(category), categorized_at, VALUES(categorized_at)),"
+                       " expired_at = IF(category <=> VALUES(category), expired_at, NULL),"
+                       " archived_at = IF(category <=> VALUES(category), archived_at, NULL),"
+                       " language = VALUES(language), language_confidence = VALUES(language_confidence), category = VALUES(category), category_confidence = VALUES(category_confidence), connection_id = COALESCE(VALUES(connection_id), connection_id)")]
+                 (mapcat (partial metadata-row now) chunk))))))))
 
 (defn update-metadata-language-batch
   "Write only the detected language of stored e-mails ([{:message-id :language :language-confidence}]).
@@ -368,9 +294,7 @@
       (jdbc/execute! conn
         (into [(str "INSERT INTO metadata (message_id, language, language_confidence) VALUES "
                     (string/join ", " (repeat (count chunk) "(?, ?, ?)"))
-                    (if (mariadb?)
-                      " ON DUPLICATE KEY UPDATE language = VALUES(language), language_confidence = VALUES(language_confidence)"
-                      " ON CONFLICT(message_id) DO UPDATE SET language = excluded.language, language_confidence = excluded.language_confidence"))]
+                    " ON DUPLICATE KEY UPDATE language = VALUES(language), language_confidence = VALUES(language_confidence)")]
               (mapcat (juxt :message-id :language :language-confidence) chunk))))))
 
 (def batch-size 500)
@@ -380,7 +304,7 @@
 (defn buffer-size
   "How many e-mails a buffer holds (headers plus metadata-only entries)."
   [buffer]
-  (or (:count buffer) (count (:headers buffer))))
+  (:count buffer))
 
 (declare add-to-buffer*)
 
@@ -402,7 +326,7 @@
   [e-mail buffer metadata-only?]
   ;; A re-enrichment only contributes its language (see update-metadata-language-batch).
   (let [with-metadata (fn [b] (if (some? (:metadata e-mail))
-                                 (update b (if metadata-only? :languages :metadata) (fnil conj []) (:metadata e-mail))
+                                 (update b (if metadata-only? :languages :metadata) conj (:metadata e-mail))
                                  b))]
      (-> (if metadata-only?
            buffer
@@ -411,7 +335,7 @@
                (update :bodies into (:body e-mail))
                (update :participants into (:participants e-mail))))
          with-metadata
-         (update :count (fnil inc 0)))))
+         (update :count inc))))
 
 (defn- bodyless-message-ids [headers bodies]
   (let [covered (set (map :message-id bodies))]
@@ -453,8 +377,7 @@
       (let [missing (bodyless-message-ids (:headers buffer) (:bodies buffer))]
         (when (seq missing)
           (t/log! :warn ["No body parts parsed for message ID(s):" missing]))))
-    (doseq [chunk (chunk-bodies (:bodies buffer))]
-      (save-bodies tx chunk))
+    (save-bodies tx (:bodies buffer))
     (doseq [chunk (partition-all participant-insert-max-rows (:participants buffer))]
       (save-contacts tx chunk)
       (save-communications tx chunk))
@@ -484,22 +407,19 @@
   "Keep the database event loop alive when a batch save fails: the transaction has already rolled
    back, so nothing partial was written. A failed batch of several e-mails is retried one e-mail at a
    time, so a single row the database rejects (a column limit on MariaDB, a constraint) costs that one
-   e-mail and not the other 499 of an import. Returns the Message-IDs that could not be saved in the
-   end (empty when everything was saved), so the barrier can tell (see database-event-loop)."
+   e-mail and not the other 499 of an import."
   [buffer]
   (try
     (save-emails-in-buffer buffer)
-    []
     (catch Exception e
       (if (<= (buffer-size buffer) 1)
         (let [message-id (or (some :message-id (:headers buffer)) (some :message-id (:metadata buffer)) (some :message-id (:languages buffer)))]
           (t/log! {:level :error :error e}
                   ["Saving e-mail" message-id
-                   "failed and was rolled back. It was not written and will be picked up by a later backfill or re-parse:" (.getMessage e)])
-          [(or message-id "(unknown Message-ID)")])
+                   "failed and was rolled back. It was not written and will be picked up by a later backfill or re-parse:" (.getMessage e)]))
         (do (t/log! {:level :warn :error e}
                     ["Saving a batch of" (buffer-size buffer) "e-mails failed and was rolled back; retrying them one by one so a single rejected e-mail does not discard the others:" (.getMessage e)])
-            (vec (mapcat save-buffer-logging-errors! (buffer->single-email-buffers buffer))))))))
+            (run! save-buffer-logging-errors! (buffer->single-email-buffers buffer)))))))
 
 (defn- metadata-only-event?
   "True for a re-enrichment of an e-mail that is already stored (see plauna.server's language
@@ -520,13 +440,6 @@
     ;; thread also lets shutdown block until the final partial buffer has been flushed.
     (async/thread
       (try
-        (let [;; Message-IDs whose save failed since the last barrier: a barrier confirms that everything
-              ;; before it was SAVED, so it reports them instead of plain success (see messaging/barrier!).
-              failed (volatile! [])
-              save! (fn [buffer]
-                      (let [not-saved (save-buffer-logging-errors! buffer)]
-                        (when (and (sequential? not-saved) (every? string? not-saved))
-                          (vswap! failed into not-saved))))]
         (loop [event (async/<!! local-chan)
                buffer (empty-buffer)]
           (cond
@@ -534,32 +447,23 @@
             (do
               (when (pos? (buffer-size buffer))
                 (t/log! :info ["Database event loop is stopping; flushing" (buffer-size buffer) "buffered email(s)."])
-                (save! buffer))
+                (save-buffer-logging-errors! buffer))
               :stopped)
-
-            ;; Everything that came before the barrier is saved - its transaction committed - before the
-            ;; barrier is confirmed (see messaging/barrier!).
-            (messaging/barrier-event? event)
-            (do (when (pos? (buffer-size buffer))
-                  (save! buffer))
-                (deliver (get-in event [:options :barrier]) {:failed @failed})
-                (vreset! failed [])
-                (recur (async/<!! local-chan) (empty-buffer)))
 
             (= :timed-out event)
             (do (when (pos? (buffer-size buffer))
                   (t/log! :debug ["Received timeout. Saving everything in the buffer."])
-                  (save! buffer))
+                  (save-buffer-logging-errors! buffer))
                 (recur (async/<!! local-chan) (empty-buffer)))
 
             (>= (buffer-size buffer) batch-size)
             (do (t/log! :debug ["DB buffer full. Emptying"])
-                (save! (add-to-buffer (:payload event) buffer (metadata-only-event? event)))
+                (save-buffer-logging-errors! (add-to-buffer (:payload event) buffer (metadata-only-event? event)))
                 (recur (async/<!! local-chan) (empty-buffer)))
 
             :else
             (recur (async-utils/fetch-or-timeout!! local-chan 1000)
-                   (add-to-buffer (:payload event) buffer (metadata-only-event? event))))))
+                   (add-to-buffer (:payload event) buffer (metadata-only-event? event)))))
         (catch Throwable t
           (t/log! {:level :error :error t} "The database event loop crashed. Its subscriptions are released so the supervisor's restart can take over.")
           :crashed)
@@ -581,13 +485,9 @@
 (defn year-bucket
   "The year of an e-mail's date in zone (Plauna's time zone, as the list's date filter uses it), as a
    SQL expression. The date is shifted by the zone's New Year offset and read as UTC: FROM_UNIXTIME
-   would use the MariaDB session's zone, and SQLite's unixepoch is UTC, so the same e-mail used to count
-   in different years on the two databases."
+   would use the MariaDB session's zone."
   [zone]
-  (let [shifted [:+ :date [:inline (new-year-offset-seconds zone)]]]
-    (if (mariadb?)
-      [:year [:timestampadd :second shifted [:inline "1970-01-01"]]]
-      [:strftime [:inline "%Y"] shifted [:inline "unixepoch"]])))
+  [:year [:timestampadd :second [:+ :date [:inline (new-year-offset-seconds zone)]] [:inline "1970-01-01"]]])
 
 (defonce ^:private email-category-locks (atom {}))
 
@@ -609,42 +509,18 @@
                    (update-in active [message-id :users] dec))))))))
 
 (defn- update-metadata-on [connectable message_id category cat-confidence language lang-confidence]
-  (if (mariadb?)
-    (jdbc/execute! connectable
-      ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
-       message_id category cat-confidence language lang-confidence])
-    (jdbc/execute! connectable (-> (insert-into :metadata)
-                            (values [{:message_id          message_id
-                                      :category            category
-                                      :category_modified   (sql-now)
-                                      :category_confidence cat-confidence
-                                      :language            language
-                                      :language_modified   (sql-now)
-                                      :language_confidence lang-confidence}])
-                            (upsert (-> (on-conflict :message_id)
-                                        (do-update-set :category
-                                                       :category_modified
-                                                       :category_confidence
-                                                       :language
-                                                       :language_modified
-                                                       :language_confidence)))
-                            (honey/format)))))
+  (jdbc/execute! connectable
+    ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
+     message_id category cat-confidence language lang-confidence]))
 
 (defn- category-changed-on [connectable message-id]
   (jdbc/execute! connectable (honey/format {:update :metadata
                                             :set    {:expired-at nil :archived-at nil :categorized-at (epoch-seconds)}
                                             :where  [:= :message-id message-id]})))
 
-(defn category-changed!
-  "Record that an e-mail just got a different category: from now on it is an e-mail of the new
-   category. Its retention counts from now (categorized_at), and a retention or archive mark from the
-   previous category is cleared, so the new category's retention and flag handling see it again."
-  [message-id]
-  (category-changed-on (ds) message-id))
-
 (defn save-metadata!
   "Write an e-mail's category and language (see update-metadata-on) and, when category-changed?, record
-   the change (see category-changed!) in one transaction: the new category alone, with the holding
+   the change (see category-changed-on) in one transaction: the new category alone, with the holding
    folder or trash mark of the old one still set, would let the next clean-up move the e-mail on as if
    it had kept its old category."
   [message-id category cat-confidence language lang-confidence category-changed?]
@@ -655,31 +531,18 @@
 (defn update-metadata-category
   "Set the category of a stored e-mail. Every caller changes the category, so in the same statement
    the e-mail's retention starts anew (categorized_at) and a retention mark from the previous category
-   is cleared (see category-changed!)."
+   is cleared (see category-changed-on)."
   [message_id category confidence]
   (with-email-category-lock message_id
     (fn []
-      (if (mariadb?)
-        (jdbc/execute! (ds)
-          ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at, archived_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL, NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL, archived_at = NULL"
-           message_id category confidence])
-        (jdbc/execute! (ds) (-> (insert-into :metadata)
-                                (values [{:message_id message_id :category category :category_modified (sql-now) :category_confidence confidence
-                                          :categorized_at (epoch-seconds) :expired_at nil :archived_at nil}])
-                                (upsert (-> (on-conflict :message_id)
-                                            (do-update-set :category :category_modified :category_confidence :categorized_at :expired_at :archived_at)))
-                                (honey/format)))))))
+      (jdbc/execute! (ds)
+        ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at, archived_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL, NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL, archived_at = NULL"
+         message_id category confidence]))))
 
 (defn update-metadata-language [message_id language confidence]
-  (if (mariadb?)
-    (jdbc/execute! (ds)
-      ["INSERT INTO metadata (message_id, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
-       message_id language confidence])
-    (jdbc/execute! (ds) (-> (insert-into :metadata)
-                            (values [{:message_id message_id :language language :language_modified (sql-now) :language_confidence confidence}])
-                            (upsert (-> (on-conflict :message_id)
-                                        (do-update-set :language :language_modified :language_confidence)))
-                            (honey/format)))))
+  (jdbc/execute! (ds)
+    ["INSERT INTO metadata (message_id, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
+     message_id language confidence]))
 
 (defn update-email-folder
   "Record the IMAP folder a message currently lives in, so later moves can find it regardless of category-to-folder mapping changes."
@@ -733,16 +596,9 @@
 
 (defn save-category-folder-watermark!
   [connection-id folder uid-validity last-uid]
-  (if (mariadb?)
-    (jdbc/execute! (ds)
-      ["INSERT INTO category_folder_watermarks (connection_id, folder, uid_validity, last_uid, updated_at) VALUES (?, ?, ?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE uid_validity = VALUES(uid_validity), last_uid = VALUES(last_uid), updated_at = VALUES(updated_at)"
-       connection-id folder uid-validity last-uid])
-    (jdbc/execute! (ds) (-> (insert-into :category-folder-watermarks)
-                            (values [{:connection-id connection-id :folder folder :uid-validity uid-validity
-                                      :last-uid last-uid :updated-at (sql-now)}])
-                            (upsert (-> (on-conflict :connection-id :folder)
-                                        (do-update-set :uid-validity :last-uid :updated-at)))
-                            (honey/format)))))
+  (jdbc/execute! (ds)
+    ["INSERT INTO category_folder_watermarks (connection_id, folder, uid_validity, last_uid, updated_at) VALUES (?, ?, ?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE uid_validity = VALUES(uid_validity), last_uid = VALUES(last_uid), updated_at = VALUES(updated_at)"
+     connection-id folder uid-validity last-uid]))
 
 (defn categorized-message-ids-in-folder
   "The Message-IDs of stored, categorized e-mails whose recorded location is the folder of the connection."
@@ -834,23 +690,6 @@
   []
   (some? (jdbc/execute-one! (ds) ["SELECT 1 FROM headers LIMIT 1"])))
 
-(defn content-match-message-ids
-  "The message ids whose body content contains search-text literally: the SQLite body search, resolved
-   once so the e-mail list's statements can inline the ids instead of each rescanning every body."
-  ([search-text] (content-match-message-ids search-text nil))
-  ([search-text date-where]
-   (mapv :message-id
-         (jdbc/execute! (ds) (honey/format (if date-where
-                                             ;; The date range first: a narrow range must not scan every body.
-                                             {:select-distinct [[:bodies.message-id :message-id]]
-                                              :from [:bodies]
-                                              :join [:headers [:= :headers.message-id :bodies.message-id]]
-                                              :where [:and date-where (sql/like-contains :bodies.content search-text)]}
-                                             {:select-distinct [:message-id]
-                                              :from [:bodies]
-                                              :where (sql/like-contains :content search-text)}))
-                        builder-function-kebab))))
-
 (defn parse-batch [id]
   (jdbc/execute-one! (ds) (honey/format {:select [:*] :from [:parse-batches] :where [:= :id id]}) builder-function-kebab))
 
@@ -883,49 +722,23 @@
   (when (seq tokens-by-id)
     (jdbc/with-transaction [tx (ds)]
       (let [ids (vec (keys tokens-by-id))
-            ;; A write first: on SQLite it takes the write lock (waiting for it like any write), so no
-            ;; e-mail can vanish between the check below and the INSERT. A transaction that read first
-            ;; would fail at once when another connection writes. The rows are replaced anyway.
             _ (jdbc/execute! tx (into [(str "DELETE FROM training_tokens WHERE message_id IN (" (in-clause-placeholders (count ids)) ")")]
                                       ids))
-            ;; MariaDB: the shared lock keeps the found headers until the commit.
+            ;; The shared lock keeps the found headers until the commit.
             existing (into #{} (map :message_id)
-                           (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count ids)) ")"
-                                                         (when (mariadb?) " LOCK IN SHARE MODE"))]
+                           (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count ids)) ") LOCK IN SHARE MODE")]
                                                    ids)
                                           builder-function))
             now (epoch-seconds)
             rows (into [] (keep (fn [[id tokens]] (when (existing id) [id tokens now version]))) tokens-by-id)]
+        ;; Plain INSERT: the DELETE above removed every row of these ids.
         (when (seq rows)
-          (let [insert (builder/for-insert-multi :training_tokens [:message_id :tokens :generated_at :version] rows {})]
-            (jdbc/execute! tx
-                           (if (mariadb?)
-                             (conj (rest insert) (str (first insert) " ON DUPLICATE KEY UPDATE tokens = VALUES(tokens), generated_at = VALUES(generated_at), version = VALUES(version)"))
-                             (conj (rest insert) (string/replace-first (first insert) #"^INSERT" "INSERT OR REPLACE"))))))))))
+          (jdbc/execute! tx (builder/for-insert-multi :training_tokens [:message_id :tokens :generated_at :version] rows {})))))))
 
 (defn delete-training-tokens!
   "Drop the cached tokens of a message whose content changed, so the next training recomputes them."
   [message-id]
   (jdbc/execute! (ds) (honey/format {:delete-from :training-tokens :where [:= :message-id message-id]})))
-
-(defn delete-all-category-scores!
-  "Forget every stored model score."
-  []
-  (jdbc/execute! (ds) ["DELETE FROM category_scores"]))
-
-(defn- category-scores-insert
-  "The INSERT statement for rows of [message-id category-id confidence]; an existing row is replaced."
-  [rows]
-  (let [insert (builder/for-insert-multi :category_scores [:message_id :category_id :confidence] (vec rows) {})]
-    (if (mariadb?)
-      (conj (rest insert) (str (first insert) " ON DUPLICATE KEY UPDATE confidence = VALUES(confidence)"))
-      (conj (rest insert) (string/replace-first (first insert) #"^INSERT" "INSERT OR REPLACE")))))
-
-(defn save-category-scores!
-  "Store model scores, rows of [message-id category-id confidence]; an existing row is replaced."
-  [rows]
-  (when (seq rows)
-    (jdbc/execute! (ds) (category-scores-insert rows))))
 
 (defn replace-category-scores!
   "Replace the stored model scores of the given e-mails with rows of [message-id category-id
@@ -934,20 +747,20 @@
   [message-ids rows]
   (when (seq message-ids)
     (jdbc/with-transaction [tx (ds)]
-      ;; The DELETE comes first: on SQLite it takes the write lock, so no e-mail can vanish between the
-      ;; existence check below and the INSERT.
       (jdbc/execute! tx (into [(str "DELETE FROM category_scores WHERE message_id IN (" (in-clause-placeholders (count message-ids)) ")")]
                               message-ids))
       (when (seq rows)
         (let [row-ids (vec (distinct (map first rows)))
+              ;; The shared locks keep the found e-mails and categories until the commit.
               existing-ids (into #{} (map :message_id)
-                                 (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count row-ids)) ")")]
+                                 (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count row-ids)) ") LOCK IN SHARE MODE")]
                                                          row-ids)
                                                 builder-function))
-              existing-categories (into #{} (map :id) (jdbc/execute! tx ["SELECT id FROM categories"] builder-function))
+              existing-categories (into #{} (map :id) (jdbc/execute! tx ["SELECT id FROM categories LOCK IN SHARE MODE"] builder-function))
               kept (filterv (fn [[message-id category-id]] (and (existing-ids message-id) (existing-categories category-id))) rows)]
+          ;; Plain INSERT: the DELETE above removed every row of these e-mails.
           (when (seq kept)
-            (jdbc/execute! tx (category-scores-insert kept))))))))
+            (jdbc/execute! tx (builder/for-insert-multi :category_scores [:message_id :category_id :confidence] kept {}))))))))
 
 (defn delete-unscorable-category-scores!
   "Drop the stored scores of e-mails a scoring run no longer covers (they lost their language)."
@@ -965,12 +778,6 @@
                                      category-id]
                                     message-ids)
                          builder-function))))
-
-(defn category-scores-of
-  "The stored model scores of one e-mail as {category-id confidence}."
-  [message-id]
-  (into {} (map (juxt :category_id :confidence))
-        (jdbc/execute! (ds) ["SELECT category_id, confidence FROM category_scores WHERE message_id = ?" message-id] builder-function)))
 
 (defn- existing-parse-failure
   "The entry a repeated failure belongs to: the same UID, or - when the UID could not be read - the
@@ -1104,7 +911,7 @@
 (defn delete-category-by-id
   "Delete a category and, in the same transaction, clear it from every metadata row that still
    references it. metadata.category is a non-cascading foreign key, so deleting first would fail
-   under MariaDB (and now under SQLite too) — and skipping the cleanup would leave dangling ids."
+   — and skipping the cleanup would leave dangling ids."
   [id]
   (jdbc/with-transaction [tx (ds)]
     (jdbc/execute! tx ["UPDATE metadata SET category = NULL, category_confidence = NULL WHERE category = ?" id])
@@ -1144,7 +951,7 @@
    Plauna has not moved to the trash yet and whose location is known:
    [{:message-id :folder :connection-id :archived-at :archived-folder}], oldest first. The retention starts when the
    e-mail was moved to the holding folder (archived_at), otherwise when it got the category (see
-   category-changed!). With archived-only? (a category with a holding folder) only e-mails that are
+   category-changed-on). With archived-only? (a category with a holding folder) only e-mails that are
    in the holding folder count. E-mails without a recorded folder or account are left out: Plauna
    cannot tell where they are."
   ([category-id cutoff] (expired-emails category-id cutoff false))
@@ -1257,7 +1064,7 @@
                  builder-function-kebab))
 
 (defn delete-email-by-message-id [message-id]
-  ;; Cascades to bodies/communications/metadata; SQLite enforces this via foreign_keys=true in the URL.
+  ;; Cascades to bodies, communications and metadata.
   (jdbc/execute! (ds) ["DELETE FROM headers WHERE message_id = ?" message-id]))
 
 (defn category-by-name [category-name]
@@ -1280,57 +1087,47 @@
 
 (defn- sort-key [value] (string/lower-case (or value "")))
 
+(defn- capped-distinct
+  "Run a grouped distinct-value query: other-filters-where (a honeysql where-clause built from the OTHER
+   active column filters, or nil) scopes it to values still reachable given those filters, the same way
+   Excel's AutoFilter narrows a column's dropdown. It needs the join to metadata, which only the other
+   filters read. Capped to the distinct-value-limit values with the newest e-mail (see
+   most-recent-first), returned sorted by sort-fn."
+  [query base-cond other-filters-where label sort-fn]
+  (let [result (jdbc/execute! (ds) (honey/format (most-recent-first
+                                                  (cond-> (assoc query :where (if other-filters-where [:and base-cond other-filters-where] base-cond))
+                                                    other-filters-where (assoc :left-join [:metadata [:= :headers.message-id :metadata.message-id]]))))
+                              builder-function)]
+    (when (= distinct-value-limit (count result))
+      (t/log! :info [label "filter: more than" distinct-value-limit "distinct values exist; showing the" distinct-value-limit "with the newest e-mails"]))
+    (vec (sort-by sort-fn result))))
+
 (defn distinct-subjects
-  "Distinct, non-blank subjects. other-filters-where (a honeysql where-clause built from the OTHER
-   active column filters, or nil) scopes the list to subjects that are still reachable given those
-   filters — e.g. once a category is picked, only subjects that occur in that category are offered —
-   the same way Excel's own AutoFilter narrows a column's dropdown as other filters are applied.
-   The join to metadata exists only so other-filters-where can reference metadata columns.
-   Capped to the distinct-value-limit subjects with the newest e-mail, returned alphabetically."
-  ([] (distinct-subjects nil))
-  ([other-filters-where]
-   (let [base-cond [:and [:is-not :headers.subject nil] [:<> :headers.subject ""]]
-         result (jdbc/execute! (ds) (honey/format (most-recent-first
-                                                   (cond-> {:select [:headers.subject]
-                                                            :from [:headers]
-                                                            :where (if other-filters-where [:and base-cond other-filters-where] base-cond)
-                                                            :group-by [:headers.subject]}
-                                                     ;; Only the other filters read metadata columns.
-                                                     other-filters-where (assoc :left-join [:metadata [:= :headers.message-id :metadata.message-id]]))))
-                                builder-function)]
-     (when (= distinct-value-limit (count result))
-       (t/log! :info ["Subject filter: more than" distinct-value-limit "distinct subjects exist; showing the" distinct-value-limit "with the newest e-mails"]))
-     (vec (sort-by (juxt (comp sort-key :subject) :subject) result)))))
+  "Distinct, non-blank subjects (see capped-distinct), alphabetically."
+  [other-filters-where]
+  (capped-distinct {:select [:headers.subject] :from [:headers] :group-by [:headers.subject]}
+                   [:and [:is-not :headers.subject nil] [:<> :headers.subject ""]]
+                   other-filters-where "Subject"
+                   (juxt (comp sort-key :subject) :subject)))
 
 (defn- distinct-contacts-by-type
-  "Distinct (contact-key, name, address) contacts that appear with any of participant-types
-   (e.g. [\"sender\" \":sender\"] — legacy rows may store the type with a leading colon, see the
-   defensive strip in core.email/construct-participants). other-filters-where scopes the list to
-   contacts still reachable given the OTHER active column filters — see distinct-subjects.
-   Capped to the distinct-value-limit contacts with the newest e-mail, returned by address."
-  ([participant-types] (distinct-contacts-by-type participant-types nil))
-  ([participant-types other-filters-where]
-   (let [type-cond [:in :communications.type participant-types]
-         result (jdbc/execute! (ds) (honey/format (most-recent-first
-                                                   (cond-> {:select [:contacts.contact-key :contacts.name :contacts.address]
-                                                            :from [:contacts]
-                                                            :join [:communications [:= :communications.contact-key :contacts.contact-key]
-                                                                   :headers [:= :headers.message-id :communications.message-id]]
-                                                            :where (if other-filters-where [:and type-cond other-filters-where] type-cond)
-                                                            :group-by [:contacts.contact-key :contacts.name :contacts.address]}
-                                                     other-filters-where (assoc :left-join [:metadata [:= :headers.message-id :metadata.message-id]]))))
-                                builder-function)]
-     (when (= distinct-value-limit (count result))
-       (t/log! :info ["Contact filter: more than" distinct-value-limit "distinct contacts exist for types" participant-types "; showing the" distinct-value-limit "with the newest e-mails"]))
-     (vec (sort-by (juxt (comp sort-key :address) (comp sort-key :name) :contact_key) result)))))
+  "Distinct (contact-key, name, address) contacts that appear with any of participant-types (see
+   capped-distinct), by address."
+  [participant-types other-filters-where]
+  (capped-distinct {:select [:contacts.contact-key :contacts.name :contacts.address]
+                    :from [:contacts]
+                    :join [:communications [:= :communications.contact-key :contacts.contact-key]
+                           :headers [:= :headers.message-id :communications.message-id]]
+                    :group-by [:contacts.contact-key :contacts.name :contacts.address]}
+                   [:in :communications.type participant-types]
+                   other-filters-where "Contact"
+                   (juxt (comp sort-key :address) (comp sort-key :name) :contact_key)))
 
-(defn distinct-senders
-  ([] (distinct-contacts-by-type ["sender" ":sender" "from"]))
-  ([other-filters-where] (distinct-contacts-by-type ["sender" ":sender" "from"] other-filters-where)))
+(defn distinct-senders [other-filters-where]
+  (distinct-contacts-by-type ["sender" "from"] other-filters-where))
 
-(defn distinct-recipients
-  ([] (distinct-contacts-by-type ["receiver" ":receiver"]))
-  ([other-filters-where] (distinct-contacts-by-type ["receiver" ":receiver"] other-filters-where)))
+(defn distinct-recipients [other-filters-where]
+  (distinct-contacts-by-type ["receiver"] other-filters-where))
 
 (defn distinct-header-categories
   "Distinct metadata.category values (a real category id, or nil for uncategorized) among headers
@@ -1360,26 +1157,6 @@
 (defn update-language-preference [preference]
   (jdbc/execute! (ds) ["UPDATE category_training_preferences SET use_in_training = ?  WHERE id = ?" (:use preference) (:id preference)] builder-function))
 
-;;;;;;;;;;;;;; Refactored call stuff
-
-(defn headers-for-strict-options [strict]
-  (if strict
-    "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers INNER JOIN metadata ON headers.message_id = metadata.message_id"
-    "SELECT headers.message_id, in_reply_to, subject, mime_type, date FROM headers LEFT JOIN metadata ON headers.message_id = metadata.message_id"))
-
-(defn convert-to-count [sql-result entity]
-  (let [sql (first sql-result)
-        ;; replace-first (not replace): a WHERE ... IN (SELECT ... FROM ...) subquery (e.g. the "From"
-        ;; e-mail filter) has its own "SELECT ... FROM" later in the string. A global replace would
-        ;; rewrite that one too, leaving a second unfilled "%s" for the single `format` argument below.
-        ;; Non-greedy ".*?" keeps this first replacement scoped to the outer projection up to its FROM;
-        ;; (?is) makes it case-insensitive and dot-matches-newline. Strip a trailing ORDER BY (counts
-        ;; must not carry ordering).
-        to-format (-> sql
-                      (string/replace-first #"(?is)SELECT .*? FROM" "SELECT COUNT(%s) as count FROM")
-                      (string/replace #"(?is)\s+ORDER BY .*$" ""))]
-    (when (= entity :enriched-email) (flatten [(format to-format "headers.message_id") (rest sql-result)]))))
-
 (def key-lookup {:message-id :headers.message_id
                  :date :headers.date
                  :category :metadata.category
@@ -1387,23 +1164,24 @@
                  :category-modified :metadata.category_modified})
 
 (defn change-important-keys [key]
-  (let [lookup (get key-lookup key)]
-    (if (nil? lookup)
-      key
-      lookup)))
+  (get key-lookup key key))
 
-(defmulti data->sql :entity)
+(defn email-query
+  "The HoneySQL query for e-mail headers with their metadata (an inner join with :strict, else a left
+   join), extended by sql-clause (:where, :order-by, :limit, ...), whose short keys are mapped to their
+   columns first (see key-lookup)."
+  [{:keys [strict]} sql-clause]
+  (merge {:select [:headers.message-id :in-reply-to :subject :mime-type :date]
+          :from [:headers]
+          (if strict :join :left-join) [:metadata [:= :headers.message-id :metadata.message-id]]}
+         (postwalk change-important-keys sql-clause)))
 
-(defmethod data->sql :enriched-email
-  ([entity-clause sql-clause]
-   (let [strict (:strict entity-clause)
-         jdbc-sql (honey/format (postwalk change-important-keys sql-clause))]
-     (flatten [(str (headers-for-strict-options strict) " " (first jdbc-sql)) (rest jdbc-sql)])))
-  ([entity-clause]
-   (let [strict (:strict entity-clause)]
-     [(headers-for-strict-options strict)])))
-
-(defn fetch-headers [entity-clause sql-clause] (jdbc/execute! (ds) (data->sql entity-clause sql-clause) builder-function-kebab))
+(defn count-query
+  "email-query as a count of the matching e-mails, without its order and limit."
+  [entity-clause sql-clause]
+  (-> (email-query entity-clause sql-clause)
+      (assoc :select [[[:count :headers.message-id] :count]])
+      (dissoc :order-by :limit :offset)))
 
 (defn fetch-metadata [message-id] (jdbc/execute-one! (ds) ["SELECT message_id, language, language_modified, language_confidence, metadata.category AS category_id, category_modified, category_confidence, categories.name AS category, connection_id FROM metadata LEFT JOIN categories ON metadata.category = categories.id WHERE metadata.message_id = ?" message-id] builder-function-kebab))
 
@@ -1449,20 +1227,33 @@
                (db->metadata (get metadata-by-id mid)))))
           headers)))
 
-(defmulti fetch-data (fn [options _] (:entity options)))
+(defn- count-emails [entity-clause sql-clause]
+  (:count (jdbc/execute-one! (ds) (honey/format (count-query entity-clause sql-clause)) builder-function-kebab)))
 
-(defmethod fetch-data :enriched-email [entity-clause sql-clause]
-  ;; :with-bodies defaults to true; only an explicit false skips body content.
-  (let [related-opts {:with-bodies (not (false? (:with-bodies entity-clause)))}]
-    (if (nil? (:page entity-clause))
-      (related-data-to-headers (map core.email/construct-header (fetch-headers entity-clause sql-clause)) related-opts)
+(defn fetch-data
+  "The enriched e-mails matching sql-clause (see email-query), with their metadata, participants and -
+   unless :with-bodies is false - bodies. With a :page request, a page of them as {:data :size :page
+   :total}; with :count-only, just {:total n} without loading any e-mail."
+  [entity-clause sql-clause]
+  (let [related-opts {:with-bodies (not (false? (:with-bodies entity-clause)))}
+        emails (fn [clause] (related-data-to-headers
+                             (map core.email/construct-header
+                                  (jdbc/execute! (ds) (honey/format (email-query entity-clause clause)) builder-function-kebab))
+                             related-opts))]
+    (cond
+      (:count-only entity-clause)
+      {:total (count-emails entity-clause sql-clause)}
+
+      (nil? (:page entity-clause))
+      (emails sql-clause)
+
+      :else
       (let [limit-offset (page/page-request->limit-offset (:page entity-clause))
-            sql-clause-with-limit-offset (conj sql-clause limit-offset)
-            data (related-data-to-headers (map core.email/construct-header (fetch-headers entity-clause sql-clause-with-limit-offset)) related-opts)]
+            data (emails (merge sql-clause limit-offset))]
         {:data  data
          :size  (count data)
          :page  (inc (quot (:offset limit-offset) (:limit limit-offset)))
-         :total (:count (jdbc/execute-one! (ds) (convert-to-count (data->sql entity-clause sql-clause) (:entity entity-clause)) builder-function-kebab))}))))
+         :total (count-emails entity-clause sql-clause)}))))
 
 (defn email-statistics-query
   "Build a portable query that counts e-mails per year of their date in zone (see year-bucket). The
@@ -1485,23 +1276,10 @@
 (defn query-db [honeysql-query]
   (jdbc/execute! (ds) (honey/format honeysql-query) builder-function-kebab))
 
-(comment (honey/format
-          {:select [[[:count :headers.message-id] :count] :bodies.mime-type] :from [:bodies]
-           :join [:headers [:= :bodies.message-id :headers.message_id]]
-           :group-by [:bodies.mime-type]
-           :order-by [[:count :desc]]}))
-
 (defn update-preference [preference value]
-  (if (mariadb?)
-    (jdbc/execute! (ds)
-      ["INSERT INTO preferences (preference, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)"
-       (name preference) value])
-    (jdbc/execute! (ds)
-                   (-> {:insert-into [:preferences]
-                        :columns     [:preference :value]
-                        :values      [[(name preference) value]]}
-                       (honey/format)
-                       (insert->insert-update)) builder-function-kebab)))
+  (jdbc/execute! (ds)
+    ["INSERT INTO preferences (preference, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)"
+     (name preference) value]))
 
 (defn fetch-preference [preference]
   (let [result (jdbc/execute-one! (ds)
@@ -1511,8 +1289,7 @@
     (when (some? result) (:value result))))
 
 (defn- coerce-bool
-  "SQLite stores BOOLEANs as 1/0 integers; MariaDB JDBC can return Java true/false.
-   Normalise both representations to a Clojure boolean."
+  "A BOOLEAN column as a Clojure boolean: the driver returns true/false, or 1/0 for a TINYINT."
   [v]
   (or (= 1 v) (true? v)))
 
@@ -1540,11 +1317,8 @@
   [token-response]
   (let [params [(:connection-id token-response) (:access_token token-response) (:expires_in token-response)
                 (:refresh_token token-response) (:scope token-response) (:token_type token-response)]]
-    (if (mariadb?)
-      (jdbc/execute! (ds)
-        (into ["INSERT INTO oauth_tokens (connection_id, access_token, expires_in, refresh_token, scope, token_type) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE access_token = VALUES(access_token), expires_in = VALUES(expires_in), refresh_token = COALESCE(VALUES(refresh_token), refresh_token), scope = VALUES(scope), token_type = VALUES(token_type)"] params))
-      (jdbc/execute! (ds)
-        (into ["INSERT INTO oauth_tokens (connection_id, access_token, expires_in, refresh_token, scope, token_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(connection_id) DO UPDATE SET access_token = excluded.access_token, expires_in = excluded.expires_in, refresh_token = COALESCE(excluded.refresh_token, oauth_tokens.refresh_token), scope = excluded.scope, token_type = excluded.token_type"] params)))))
+    (jdbc/execute! (ds)
+      (into ["INSERT INTO oauth_tokens (connection_id, access_token, expires_in, refresh_token, scope, token_type) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE access_token = VALUES(access_token), expires_in = VALUES(expires_in), refresh_token = COALESCE(VALUES(refresh_token), refresh_token), scope = VALUES(scope), token_type = VALUES(token_type)"] params))))
 
 (defn update-access-token [connection-id token-response]
   (if (nil? (:refresh_token token-response))
@@ -1615,7 +1389,7 @@
     (.close pool)
     (reset! mariadb-pool nil)))
 
-(deftype SqliteDB []
+(deftype MariaDB []
   int/DB
   (fetch-connection [_ id] (get-connection id))
   (fetch-oauth-token-data [_ connection-id] (get-oauth-tokens connection-id))
@@ -1629,13 +1403,11 @@
   (save-category [_ category-name destination-folder color flag-color retention-days archive] (create-category category-name destination-folder color flag-color retention-days archive))
   (update-category [_ id destination-folder color flag-color retention-days archive] (update-category id destination-folder color flag-color retention-days archive))
   (update-email-folder [_ message-id folder] (update-email-folder message-id folder))
-  (email-exists? [_ message-id] (email-exists? message-id))
   (record-parse-batch-email [_ batch-id message-id] (record-parse-batch-email! batch-id message-id))
   (record-parse-failure [_ failure] (record-parse-failure! failure))
   (resolve-parse-failures [_ connection-id folder uid message-id] (resolve-parse-failures! connection-id folder uid message-id))
   (parse-failure-keys [_ connection-id folder] (parse-failure-keys connection-id folder))
   (fetch-parse-batch-message-ids [_ batch-id] (parse-batch-message-ids batch-id))
-  (fetch-email-location [_ message-id] (email-location message-id))
   (fetch-categorized-message-ids-in-folder [_ connection-id folder] (categorized-message-ids-in-folder connection-id folder))
   (fetch-email-category-state [_ message-id] (email-category-state message-id))
   (update-email-category [_ message-id category-id confidence] (update-metadata-category message-id category-id confidence))
@@ -1643,16 +1415,5 @@
   (fetch-category-folder-watermark [_ connection-id folder] (category-folder-watermark connection-id folder))
   (save-category-folder-watermark [_ connection-id folder uid-validity last-uid] (save-category-folder-watermark! connection-id folder uid-validity last-uid))
   (fetch-parse-batch [_ id] (parse-batch id))
-  (fetch-content-match-ids [_ search-text date-where] (content-match-message-ids search-text date-where))
-  (save-email [_ email]
-    ;; One transaction per email, and failures propagate: a partially-saved email whose header
-    ;; already exists would otherwise be skipped by every future backfill (see save-emails-in-buffer).
-    (jdbc/with-transaction [tx (ds)]
-      (save-headers tx [(:header email)])
-      (if (seq (:body email))
-        (save-bodies tx (:body email))
-        (t/log! :warn ["No body parts parsed for message ID:" (-> email :header :message-id)]))
-      (when (seq (:participants email))
-        (save-contacts tx (:participants email))
-        (save-communications tx (:participants email)))
-      (when (seq (:metadata email)) (update-metadata-batch tx [(:metadata email)])))))
+  ;; One transaction, and failures propagate (see save-emails-in-buffer).
+  (save-email [_ email] (save-emails-in-buffer (add-to-buffer email (empty-buffer)))))

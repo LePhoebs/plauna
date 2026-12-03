@@ -16,7 +16,6 @@
             [plauna.core.flags :as flags]
             [plauna.database :as db]
             [plauna.db-config :as db-cfg]
-            [plauna.db-migration :as db-mig]
             [plauna.files :as files]
             [plauna.markup :as markup]
             [plauna.messaging :as messaging]
@@ -36,7 +35,6 @@
            [java.time Duration Instant LocalTime ZonedDateTime ZoneId]
            [java.util UUID]
            [java.util.concurrent ExecutorService Executors ScheduledExecutorService ThreadFactory TimeUnit]
-           [java.util.concurrent.locks ReentrantLock]
            [org.eclipse.jetty.server Server]
            [org.eclipse.jetty.util.thread QueuedThreadPool]))
 
@@ -349,8 +347,7 @@
 (defn language-preferences []
   (let [preferences (db/get-language-preferences)
         ;; Drop nil/blank languages as well as "n/a": metadata rows without a detected language would
-        ;; otherwise be treated as a preference to insert, violating the NOT NULL constraint (which
-        ;; MariaDB propagates as a 500, unlike SQLite's INSERT OR IGNORE).
+        ;; otherwise be treated as a preference to insert, violating the NOT NULL constraint (a 500).
         languages (filterv (fn [lang] (and (not (st/blank? lang)) (not= "n/a" lang)))
                            (mapv :language (db/get-languages)))]
     (if (empty? languages)
@@ -637,7 +634,7 @@
         trained-at (some-> (p/last-successful-training-at) str)
         entity-query {:entity :enriched-email :with-bodies false}
         where [:<> :language nil]
-        total (:total (db/fetch-data (assoc entity-query :page {:size 1 :page 1}) {:where where}))]
+        total (:total (db/fetch-data (assoc entity-query :count-only true) {:where where}))]
     (p/record-model-scores-started!)
     (swap! scoring-progress assoc :total (or total 0))
     (loop [after nil]
@@ -1148,8 +1145,6 @@
         (t/log! :warn "The retention run did not finish within 5 seconds; stopping it.")
         (.shutdownNow executor)))))
 
-(declare call-while-running!)
-
 (defn start-manual-retention!
   "Run the retention now on a background thread and report the result as a toast. Returns false when
    a run is already in progress."
@@ -1157,7 +1152,7 @@
   (if @retention-running
     false
     (do (async/thread
-          (let [totals (call-while-running! run-retention! (constantly nil))]
+          (let [totals (run-retention!)]
             (cond (nil? totals) (add-to-messages (message :info :msg.another-clean-up-was-already-running))
                   (:error totals) (add-to-messages (message :alert :msg.the-clean-up-failed-please-see))
                   :else (add-to-messages {:type :success :content (str "Clean-up finished: " (retention-summary-text totals) ".")}))))
@@ -1472,94 +1467,19 @@
     (client/disconnect connection-data))
   (connect-control-response context request id))
 
-(def sqlite-delete-confirmation "Delete SQLite")
-
-(def ^:private compared-tables
-  "Tables whose row counts the database page shows for the old SQLite file next to MariaDB, so the
-   user can see that the SQLite file is an outdated copy before deleting it."
-  [["connections" "IMAP connections"] ["headers" "E-mails"] ["categories" "Categories"]])
-
-(defn- format-bytes [bytes]
-  (cond (>= bytes (* 1024 1024 1024)) (format "%.1f GB" (/ bytes 1024.0 1024.0 1024.0))
-        (>= bytes (* 1024 1024)) (format "%.1f MB" (/ bytes 1024.0 1024.0))
-        (>= bytes 1024) (format "%.1f KB" (/ bytes 1024.0))
-        :else (str bytes " B")))
-
-(defn- sqlite-file-exists? []
-  (.exists (clojure.java.io/file (files/path-to-db-file))))
-
-(defn- database-status []
-  (if (= :mariadb (db/db-type))
-    (let [cfg (db-cfg/load-config)]
-      {:type "mariadb" :host (:host cfg) :port (:port cfg) :name (:name cfg) :user (:user cfg)})
-    {:type "sqlite" :path (files/path-to-db-file)}))
-
-(defn old-sqlite-info
-  "What the database page shows about a SQLite file left behind after switching to MariaDB, or nil
-   when SQLite is the active database or no file exists."
-  []
-  (when (and (= :mariadb (db/db-type)) (sqlite-file-exists?))
-    (let [tables (map first compared-tables)
-          sqlite-counts (db-mig/table-counts (db-mig/sqlite-ds) tables)
-          mariadb-counts (db-mig/table-counts (db/ds) tables)]
-      {:path (files/path-to-db-file)
-       :size (format-bytes (files/database-files-size))
-       :counts (mapv (fn [[table label]] {:label label
-                                          :sqlite (or (get sqlite-counts table) "–")
-                                          :mariadb (or (get mariadb-counts table) "–")})
-                     compared-tables)})))
-
-(defn delete-old-sqlite!
-  "Delete the SQLite file left behind after the switch to MariaDB. Refused while SQLite is the active
-   database and without the exact confirmation text. Returns the message for the database page."
-  [confirmation]
-  (cond
-    (not= :mariadb (db/db-type))
-    {:type "error" :text "SQLite is the active database; it cannot be deleted."}
-
-    (not= sqlite-delete-confirmation (some-> confirmation st/trim))
-    {:type "error" :text (str "Deletion not confirmed. Enter ‘" sqlite-delete-confirmation "’ exactly.")}
-
-    (not (sqlite-file-exists?))
-    {:type "error" :text "There is no SQLite file to delete."}
-
-    :else
-    (try (files/delete-database-file)
-         (t/log! :info ["Deleted the old SQLite database" (files/path-to-db-file) "on request."])
-         {:type "success" :text "The old SQLite database was deleted."}
-         (catch Exception e
-           (t/log! {:level :error :error e} "Could not delete the old SQLite database.")
-           {:type "error" :text (str "Could not delete the SQLite file: " (.getMessage e))}))))
-
-(defn- migration-ready-to-restart? []
-  (and (= :sqlite (db/db-type)) (db-cfg/verified-migration?)))
-
-(defn- configured-mariadb []
-  (or (db-cfg/migration-target)
-      (let [cfg (db-cfg/load-config)]
-        (if (= :mariadb (:type cfg)) cfg
-            (select-keys (db-cfg/read-file) [:ssl-mode :startup-timeout-seconds])))))
-
-(defn- database-form-config [{:keys [host port name user password]} existing]
+(defn- database-form-config
+  "The MariaDB settings the database page submits; a blank password keeps the saved one."
+  [{:keys [host port name user password]} existing]
   (merge (select-keys existing [:ssl-mode :startup-timeout-seconds])
-         {:type :mariadb :host host :port (mariadb-port port) :name name :user user
+         {:host host :port (mariadb-port port) :name name :user user
           :password (keep-existing-when-blank password (:password existing ""))}))
 
 (defn- render-database-page [extra]
-  (let [ready? (migration-ready-to-restart?)
-        staged? (some? (db-cfg/migration-target))]
-    (success-html-with-body
-     (markup/page "admin-database.html"
-                         (merge {:db-status (database-status)
-                                 :saved-config (dissoc (configured-mariadb) :password)
-                                 :migration-ready? ready?
-                                 :migration-staged? staged?
-                                 :migration-available? (and (= :sqlite (db/db-type)) (sqlite-file-exists?) (not ready?))
-                                 :old-sqlite (old-sqlite-info)
-                                 :sqlite-delete-confirmation sqlite-delete-confirmation
-                                 :header "Database"
-                                 :active-nav :system}
-                                extra)))))
+  (success-html-with-body
+   (markup/page "admin-database.html"
+                (merge {:saved-config (dissoc (db-cfg/load-config) :password)
+                        :active-nav :system}
+                       extra))))
 
 (defn empty-global-messages [] (take-messages!))
 
@@ -1889,147 +1809,6 @@
        (~@markup-call messages#)
        ~markup-call)))
 
-(defonce ^:private maintenance?
-  ;; Set right before the SQLite → MariaDB copy: from then on nothing may be written to SQLite until the
-  ;; restart that switches databases, or it would be missing on MariaDB.
-  (atom false))
-
-(defonce ^:private admitted-work (atom 0))
-
-(defn call-while-running!
-  "Admit work that must finish before a migration can take its SQLite snapshot."
-  [work paused]
-  (if (locking maintenance?
-        (when-not @maintenance?
-          (swap! admitted-work inc)
-          true))
-    (try (work)
-         (finally (swap! admitted-work dec)))
-    (paused)))
-
-(defn in-maintenance?
-  "True once Plauna paused for the SQLite → MariaDB copy (see enter-maintenance!)."
-  []
-  @maintenance?)
-
-(defn running-writers
-  "What is writing to the database right now, as short descriptions: incoming e-mails being saved,
-   folder parses and retries, moves to category folders, a clean-up, a training run, a category folder
-   scan. Empty when nothing is."
-  []
-  (cond-> []
-    (pos? (long (app/messages-in-progress))) (conj "incoming e-mails being saved")
-    (pos? (long (db/running-parse-batch-count))) (conj "a folder parse or retry")
-    (some #(= "running" (:status %)) (vals @batch-moves)) (conj "a move to category folders")
-    @retention-running (conj "a clean-up")
-    (= :running (:status @training-progress)) (conj "a training run")
-    (scoring-running?) (conj "a model scoring run")
-    (client/category-folder-scan-running?) (conj "a category folder scan")))
-
-(def maintenance-wait-millis
-  "How long the pause before the copy waits for running work to finish."
-  (* 120 1000))
-
-(defn- await-work! [pending wait-millis poll-millis]
-  (let [deadline (+ (System/currentTimeMillis) (long wait-millis))]
-    (loop []
-      (let [busy (pending)]
-        (cond
-          (empty? busy) true
-          (> (System/currentTimeMillis) deadline)
-          (throw (ex-info (str "Plauna could not pause: still running after " (quot (long wait-millis) 1000) " s: " (st/join ", " busy) ". Nothing was copied.")
-                          {:busy busy}))
-          :else (do (Thread/sleep (long poll-millis)) (recur)))))))
-
-(defn await-no-writers!
-  "Wait for in-progress background writers to finish before copying."
-  ([] (await-no-writers! maintenance-wait-millis 500))
-  ([wait-millis poll-millis]
-   (await-work! running-writers wait-millis poll-millis)))
-
-(defn- enter-maintenance!
-  "Pause everything that writes to SQLite, then confirm that nothing does any more:
-   - no new work: state-changing requests and the OAuth callback are refused (wrap-maintenance), the
-     connection retries skip (plauna.entry runs them through call-while-running!), training and
-     clean-up are no longer scheduled, the IMAP monitors and their health checks are stopped;
-   - running work ends: folder parses, retries and moves stop at their next e-mail (app/stop-bulk-work!),
-     and everything listed by running-writers is awaited (await-no-writers!);
-   - a barrier is sent through the event bus (messaging/barrier!): it is confirmed only after every
-     e-mail queued before it - by an mbox import or a language re-detection that ended just before -
-     has been parsed, enriched and saved, its transaction committed. The bus job is held by the
-     migration, so nothing new is queued after it.
-   Throws when the work does not end in time: the copy is not started, and Plauna stays paused."
-  []
-  (locking maintenance? (reset! maintenance? true))
-  (t/log! :warn "Entering maintenance for the SQLite → MariaDB copy: Plauna stays paused until it is restarted.")
-  ;; Drain admitted HTTP requests and connection retries before stopping the jobs they may start.
-  (await-work! #(when (pos? @admitted-work) ["a web request or connection retry"])
-               maintenance-wait-millis 100)
-  (app/stop-bulk-work!)
-  (doseq [[label stop!] [["automatic training" stop-training-scheduler!]
-                         ["retention" stop-retention-scheduler!]
-                         ["IMAP connections" client/disconnect-all]
-                         ["IMAP health checks" client/stop-health-checks!]]]
-    (try (stop!) (catch Throwable e (t/log! {:level :warn :error e} ["Could not stop" label]))))
-  (await-no-writers!)
-  (let [{:keys [ok timeout failed]} (messaging/barrier! maintenance-wait-millis)]
-    (cond
-      ok nil
-      timeout (throw (ex-info "Plauna could not pause: e-mails on the event bus were not saved in time. Nothing was copied." {}))
-      :else (throw (ex-info (str (count failed) " e-mail(s) could not be saved before the copy, so they are not in SQLite and would not be on MariaDB either: "
-                                 (st/join ", " (take 10 failed)) (when (> (count failed) 10) ", ...")
-                                 ". The reason is in the log. Nothing was copied. Start the migration again to copy without them, and import them again on MariaDB afterwards.")
-                            {:failed failed}))))
-  (await-no-writers! 1000 200)
-  (t/log! :info "Nothing writes to SQLite any more; copying."))
-
-(declare public-path?)
-
-(defn- maintenance-exempt? [{:keys [uri request-method]}]
-  (or (and (= "/admin/database" uri) (= :get request-method))
-      (contains? #{"/admin/database/config" "/admin/database/test" "/admin/database/migrate"
-                   "/admin/database/delete-sqlite" "/logout"} uri)
-      (and (not= "/oauth2/callback" uri) (public-path? (str uri)))))
-
-(defn wrap-maintenance
-  "While maintenance? is set, only the database page, the login and logout and the static files answer;
-   every other request gets 503. An allowlist and not a list of writing routes: some pages write while
-   they are shown (the language page records new languages, the OAuth callback stores tokens), and any
-   such write would be missing on MariaDB."
-  [handler]
-  (fn [request]
-    (if (maintenance-exempt? request)
-      (handler request)
-      (call-while-running! #(handler request)
-                           (fn [] {:status 503 :headers html-headers
-                                   :body "<p>Plauna is paused for the MariaDB migration.</p><p><a href=\"/admin/database\">Database settings</a></p>"})))))
-
-(defonce ^:private ^ReentrantLock database-operation-lock (ReentrantLock.))
-
-(defn- with-database-operation! [work]
-  (if (.tryLock database-operation-lock)
-    (try (work)
-         (finally (.unlock database-operation-lock)))
-    (render-database-page {:message {:type "error" :text "A database operation is already running."}})))
-
-(defn- migrate-database! []
-  (let [busy (running-writers)]
-    (cond
-      (migration-ready-to-restart?)
-      {:ok false :error "The copy was verified. Restart Plauna to use MariaDB."}
-
-      (seq busy)
-      {:ok false :error (str "Please wait until this has finished: " (st/join ", " busy) ".")}
-
-      ;; A paused attempt can be retried while it still owns the event bus.
-      (not (or (claim-event-bus-job! :migration)
-               (and @maintenance? (= :migration @event-bus-job))))
-      {:ok false :error (:content event-bus-busy-message)}
-
-      :else
-      (try (db-mig/migrate! enter-maintenance!)
-           (finally (when-not @maintenance? (release-event-bus-job!)))))))
-
 (defn make-routes [context]
   (comp/routes
 
@@ -2110,50 +1889,24 @@
      (render-database-page {}))
 
    (comp/POST "/admin/database/config" request
-     (with-database-operation!
-       (fn []
-         (let [params (:params request)
-               existing (configured-mariadb)
-               cfg (database-form-config params existing)]
-           (cond
-             (migration-ready-to-restart?)
-             (render-database-page {:message {:type "error" :text "The copy was verified. Restart Plauna to use MariaDB."}})
-
-             (database-password-redirected? params existing)
-             (render-database-page {:saved-config (dissoc cfg :password)
-                                    :message {:type "error" :text (:body secret-redirected-response)}})
-
-             :else
-             (do (if (= :sqlite (db/db-type))
-                   (db-cfg/save-migration-target! cfg)
-                   (db-cfg/save-config! cfg))
-                 (redirect "/admin/database?saved=1")))))))
+     (let [params (:params request)
+           existing (db-cfg/load-config)
+           cfg (database-form-config params existing)]
+       (if (database-password-redirected? params existing)
+         (render-database-page {:saved-config (dissoc cfg :password)
+                                :message {:type "error" :text (:body secret-redirected-response)}})
+         (do (db-cfg/save-config! cfg)
+             (redirect "/admin/database?saved=1")))))
 
    (comp/POST "/admin/database/test" request
      (let [params (:params request)
-           existing (configured-mariadb)
-           cfg (database-form-config params existing)
+           existing (db-cfg/load-config)
            result (if (database-password-redirected? params existing)
                     {:ok false :error (:body secret-redirected-response)}
-                    (db-mig/test-connection! cfg))]
-       (render-database-page {:saved-config (dissoc existing :password)
-                              :message (if (:ok result)
+                    (db/test-connection (database-form-config params existing)))]
+       (render-database-page {:message (if (:ok result)
                                          {:type "success" :text "Connection successful!"}
                                          {:type "error"   :text (str "Connection failed: " (:error result))})})))
-
-   (comp/POST "/admin/database/migrate" {}
-     (with-database-operation!
-       (fn []
-         (let [{:keys [ok counts error]} (migrate-database!)]
-           (render-database-page
-            (if ok
-              {:migration-counts (mapv #(assoc (get counts %) :table %) db-mig/migration-order)}
-              {:message {:type "error"
-                         :text (str "Migration failed: " error
-                                    (when @maintenance? " Restart Plauna to resume using SQLite."))}}))))))
-
-   (comp/POST "/admin/database/delete-sqlite" request
-     (render-database-page {:message (delete-old-sqlite! (get-in request [:params :confirmation]))}))
 
    (comp/GET "/admin/password" {}
      (success-html-with-body
@@ -2968,7 +2721,6 @@
                         ;; Authentication runs BEFORE the body is parsed: an anonymous request must not be
                         ;; able to make the server read (and spool to disk) an arbitrarily large multipart
                         ;; upload. Authentication only needs the session and the headers.
-                        wrap-maintenance
                         wrap-authentication
                         wrap-exception-handling
                         wrap-static-asset-revalidation

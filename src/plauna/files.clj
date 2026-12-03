@@ -13,8 +13,6 @@
 
 (set! *warn-on-reflection* true)
 
-(def database-file "email.db")
-
 (def plauna-config (atom nil))
 
 (defn expand-home [^String s]
@@ -29,35 +27,6 @@
     (let [configured-location (expand-home data-location)]
       configured-location)
     (expand-home "~/.local/state/plauna")))
-
-(defn check-and-create-database-file []
-  (let [db-file (io/file (file-dir) database-file)]
-    (if (.exists db-file)
-      nil
-      (do (.mkdirs (io/file (file-dir)))
-          (.createNewFile db-file)))))
-
-(defn path-to-db-file []
-  (str (io/file (file-dir) database-file)))
-
-(defn- database-files
-  "The SQLite file and its WAL/shared-memory companions, as far as they exist."
-  []
-  (let [db-file (path-to-db-file)]
-    (filter #(.exists ^File %) (map io/file [db-file (str db-file "-wal") (str db-file "-shm")]))))
-
-(defn database-files-size
-  "Bytes occupied by the SQLite file together with its WAL/shared-memory companions."
-  []
-  (reduce + 0 (map #(.length ^File %) (database-files))))
-
-(defn delete-database-file []
-  (let [db-file (io/file (path-to-db-file))]
-    (if (.exists db-file)
-      (do (io/delete-file db-file)
-          (io/delete-file (str db-file "-shm") true)
-          (io/delete-file (str db-file "-wal") true))
-      nil)))
 
 (defn valid-language-code?
   "True for a language code that may become part of a file name: letters, then optional -/_ parts
