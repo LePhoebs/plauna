@@ -1,36 +1,23 @@
 <div class="flex flex-wrap items-center justify-between gap-2 my-2 text-xs text-base-content/70">
   <span>{% if page.total > 0 %}{% t list.range page.first-index page.last-index page.total %}{% else %}{% t list.range-empty %}{% endif %}</span>
-  <nav class="flex items-center gap-1" aria-label="{% t list.pages %}">
-    {% if page.page > 1 %}
-    <form action="/emails" method="get">
-      {% include "emails-pagination-fields.html" %}
-      <input type="hidden" name="page" value="1" />
-      <button class="btn btn-ghost btn-xs" title="{% t list.first %}" aria-label="{% t list.first %}">«</button>
+  <nav aria-label="{% t list.pages %}">
+    <!-- The pressed button sends its page number along with the whole filter state. -->
+    <form action="/emails" method="get" class="flex items-center gap-1">
+      <input type="hidden" name="size" value="{{page.size}}" />
+      <input type="hidden" name="search-text" value="{{page.search-text}}" />
+      {% include "emails-column-filter-fields.html" %}
+      <input type="hidden" name="filter" value="{{page.filter}}" />
+      <input type="hidden" name="date-from" value="{{page.date-from}}" />
+      <input type="hidden" name="date-to" value="{{page.date-to}}" />
+      <input type="hidden" name="batch" value="{{page.batch}}" />
+      <input type="hidden" name="suggest-category" value="{{page.suggest-category}}" />
+      <input type="hidden" name="suggest-by" value="{{page.suggest-by}}" />
+      <input type="hidden" name="suggest-min" value="{{page.suggest-min}}" />
+      <button class="btn btn-ghost btn-xs" name="page" value="1" title="{% t list.first %}" aria-label="{% t list.first %}" {% if page.page <= 1 %}disabled{% endif %}>«</button>
+      <button class="btn btn-ghost btn-xs" name="page" value="{{page.page|add:-1}}" title="{% t list.back %}" aria-label="{% t list.back %}" {% if page.page <= 1 %}disabled{% endif %}>‹</button>
+      <span class="px-1 whitespace-nowrap">{% t list.page-of page.page page.total-pages %}</span>
+      <button class="btn btn-ghost btn-xs" name="page" value="{{page.page|add:1}}" title="{% t list.next %}" aria-label="{% t list.next %}" {% if page.page >= page.total-pages %}disabled{% endif %}>›</button>
+      <button class="btn btn-ghost btn-xs" name="page" value="{{page.total-pages}}" title="{% t list.last %}" aria-label="{% t list.last %}" {% if page.page >= page.total-pages %}disabled{% endif %}>»</button>
     </form>
-    <form action="/emails" method="get">
-      {% include "emails-pagination-fields.html" %}
-      <input type="hidden" name="page" value="{{page.page|add:-1}}" />
-      <button class="btn btn-ghost btn-xs" title="{% t list.back %}" aria-label="{% t list.back %}">‹</button>
-    </form>
-    {% else %}
-    <button disabled class="btn btn-ghost btn-xs" aria-label="{% t list.first %}">«</button>
-    <button disabled class="btn btn-ghost btn-xs" aria-label="{% t list.back %}">‹</button>
-    {% endif %}
-    <span class="px-1 whitespace-nowrap">{% t list.page-of page.page page.total-pages %}</span>
-    {% if page.page < page.total-pages %}
-    <form action="/emails" method="get">
-      {% include "emails-pagination-fields.html" %}
-      <input type="hidden" name="page" value="{{page.page|add:1}}" />
-      <button class="btn btn-ghost btn-xs" title="{% t list.next %}" aria-label="{% t list.next %}">›</button>
-    </form>
-    <form action="/emails" method="get">
-      {% include "emails-pagination-fields.html" %}
-      <input type="hidden" name="page" value="{{page.total-pages}}" />
-      <button class="btn btn-ghost btn-xs" title="{% t list.last %}" aria-label="{% t list.last %}">»</button>
-    </form>
-    {% else %}
-    <button disabled class="btn btn-ghost btn-xs" aria-label="{% t list.next %}">›</button>
-    <button disabled class="btn btn-ghost btn-xs" aria-label="{% t list.last %}">»</button>
-    {% endif %}
   </nav>
 </div>

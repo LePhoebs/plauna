@@ -1,0 +1,11 @@
+<!-- The interface language, in the sidebar and in the phone's "More" menu. Parameter: select-id. -->
+<form action="/ui-language" method="post" class="flex items-center gap-2">
+  <label for="{{select-id}}" class="text-xs text-base-content/60">{% t shell.language %}</label>
+  <input type="hidden" name="redirect-url" value="">
+  <select id="{{select-id}}" name="ui-language" class="select select-xs w-auto" onchange="plaunaSwitchLanguage(this)">
+    <option value="auto" {% if ui-language = "auto" %}selected{% endif %}>{% t shell.language-auto %}</option>
+    <option value="de" {% if ui-language = "de" %}selected{% endif %}>Deutsch</option>
+    <option value="en" {% if ui-language = "en" %}selected{% endif %}>English</option>
+  </select>
+  <noscript><button class="btn btn-xs" type="submit">OK</button></noscript>
+</form>

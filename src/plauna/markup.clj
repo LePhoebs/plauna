@@ -198,9 +198,10 @@
    (render "emails.html"
            (merge {:emails (map list-row emails) :page page-info :active-nav :emails
                    :messages (mapv type->toast-role messages)
-                   :checklist-text {:from {:search (i18n/t :list.search-senders) :truncated (i18n/t :list.truncated-from)}
-                                    :subject {:search (i18n/t :list.search-subjects) :truncated (i18n/t :list.truncated-subject)}
-                                    :to {:search (i18n/t :list.search-recipients) :truncated (i18n/t :list.truncated-to)}}}
+                   :column-texts {:from {:label (i18n/t :list.column-from) :search (i18n/t :list.search-senders) :truncated (i18n/t :list.truncated-from)}
+                                  :subject {:label (i18n/t :list.column-subject) :search (i18n/t :list.search-subjects) :truncated (i18n/t :list.truncated-subject)}
+                                  :to {:label (i18n/t :list.column-to) :search (i18n/t :list.search-recipients) :truncated (i18n/t :list.truncated-to)}
+                                  :category {:label (i18n/t :list.column-category)}}}
                   options))))
 
 (defn list-email-contents

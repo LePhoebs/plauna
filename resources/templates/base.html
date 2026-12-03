@@ -8,47 +8,20 @@
     <meta charset="UTF-8">
     <meta content="width=device-width, initial-scale=1" name="viewport">
     <title>Plauna</title>
-    <script>
-      // A request of a page script whose session expired gets 401 instead of the login page (which
-      // fetch would silently follow): open the login page instead of showing it as an error.
-      (function () {
-        var originalFetch = window.fetch;
-        window.fetch = function (input, init) {
-          // Marks the request as a page script's, also over plain HTTP, where browsers send no
-          // Sec-Fetch-Mode header.
-          var options = Object.assign({}, init || {});
-          var headers = new Headers(options.headers || {});
-          headers.set('X-Plauna-Fetch', '1');
-          options.headers = headers;
-          return originalFetch.call(this, input, options).then(function (response) {
-            if (response.status === 401) { window.location.href = '/login'; }
-            return response;
-          });
-        };
-        // .then(plaunaThen(next)): run next only for a successful response, otherwise show the server's
-        // message - a failed save must not look like a successful one.
-        // The language switch returns to the page it was used on. A page rendered as the answer to a
-        // form post (the Database page) names its own address; its URL is the POST route.
-        window.plaunaSwitchLanguage = function (select) {
-          var own = document.querySelector('meta[name="plauna-refresh-url"]');
-          select.form.elements['redirect-url'].value = own ? own.content : window.location.pathname + window.location.search;
-          select.form.submit();
-        };
-        window.plaunaThen = function (next) {
-          return function (response) {
-            if (response.ok) { return next(response); }
-            if (response.status === 401) { return; }
-            return response.text().then(function (text) {
-              alert((text || 'The request failed.') + ' (HTTP ' + response.status + ')');
-            });
-          };
-        };
-      })();
-    </script>
+    <script src="/js/plauna.js"></script>
     <script src="/js/pull-to-refresh.js" defer></script>
     {% block head-extra %}{% endblock %}
   </head>
   <body class="bg-base-200 text-base-content text-sm">
+    <!-- The navigation's icons, drawn once for the sidebar and the phone's bar. -->
+    <svg hidden>
+      <symbol id="icon-emails" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v12H4z"/><path d="m4 7 8 6 8-6"/></symbol>
+      <symbol id="icon-categories" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h7v7H4zM13 5h7v7h-7zM4 14h7v5H4zM13 14h7v5h-7z"/></symbol>
+      <symbol id="icon-model" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="5"/></symbol>
+      <symbol id="icon-accounts" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14c2 .7 3 2.8 3 6"/></symbol>
+      <symbol id="icon-statistics" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></symbol>
+      <symbol id="icon-system" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1c.6.5 1.3.9 2 1.2L10 21h4l.5-2.6c.7-.3 1.4-.7 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></symbol>
+    </svg>
     <!-- Logging out ends the session on the server too, so it is a POST: a GET could be triggered by any
          link or image on another site. -->
     <form id="logout-form" action="/logout" method="post" hidden></form>
@@ -58,12 +31,12 @@
       <aside class="hidden lg:flex flex-col gap-4 sticky top-0 h-screen overflow-y-auto bg-base-200 border-r border-base-300 px-2 py-4" aria-label="{% t nav.main %}">
         <a href="/emails" class="px-3"><img class="plauna-logo" src="/plauna-banner.png" alt="Plauna" style="height: 28px"/></a>
         <ul class="menu menu-sm w-full p-0 gap-0.5">
-          <li><a href="/emails" class="{% if active-nav = :emails %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16v12H4z"/><path d="m4 7 8 6 8-6"/></svg>{% t nav.emails %}</a></li>
-          <li><a href="/categories" class="{% if active-nav = :categories %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h7v7H4zM13 5h7v7h-7zM4 14h7v5H4zM13 14h7v5h-7z"/></svg>{% t nav.categories %}</a></li>
-          <li><a href="/model" class="{% if active-nav = :model %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="5"/></svg>{% t nav.model %}</a></li>
-          <li><a href="/admin/connections" class="{% if active-nav = :accounts %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14c2 .7 3 2.8 3 6"/></svg>{% t nav.accounts %}</a></li>
-          <li><a href="/statistics" class="{% if active-nav = :statistics %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>{% t nav.statistics %}</a></li>
-          <li><a href="/admin" class="{% if active-nav = :system %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1c.6.5 1.3.9 2 1.2L10 21h4l.5-2.6c.7-.3 1.4-.7 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg>{% t nav.system %}</a></li>
+          <li><a href="/emails" class="{% if active-nav = :emails %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-emails"/></svg>{% t nav.emails %}</a></li>
+          <li><a href="/categories" class="{% if active-nav = :categories %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-categories"/></svg>{% t nav.categories %}</a></li>
+          <li><a href="/model" class="{% if active-nav = :model %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-model"/></svg>{% t nav.model %}</a></li>
+          <li><a href="/admin/connections" class="{% if active-nav = :accounts %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-accounts"/></svg>{% t nav.accounts %}</a></li>
+          <li><a href="/statistics" class="{% if active-nav = :statistics %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-statistics"/></svg>{% t nav.statistics %}</a></li>
+          <li><a href="/admin" class="{% if active-nav = :system %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-system"/></svg>{% t nav.system %}</a></li>
         </ul>
         {% if nav-categories %}
         <div class="flex flex-col gap-1">
@@ -85,16 +58,7 @@
           {% else %}
           <span class="flex items-center gap-2 text-base-content/70"><span class="inline-block size-2 rounded-full bg-success"></span>{% t shell.connections-ok %}</span>
           {% endif %}
-          <form action="/ui-language" method="post" class="flex items-center gap-2">
-            <label for="ui-language-side" class="text-xs text-base-content/60">{% t shell.language %}</label>
-            <input type="hidden" name="redirect-url" value="">
-            <select id="ui-language-side" name="ui-language" class="select select-xs w-auto" onchange="plaunaSwitchLanguage(this)">
-              <option value="auto" {% if ui-language = "auto" %}selected{% endif %}>{% t shell.language-auto %}</option>
-              <option value="de" {% if ui-language = "de" %}selected{% endif %}>Deutsch</option>
-              <option value="en" {% if ui-language = "en" %}selected{% endif %}>English</option>
-            </select>
-            <noscript><button class="btn btn-xs" type="submit">OK</button></noscript>
-          </form>
+          {% include "language-switch.html" with select-id="ui-language-side" %}
           <button type="submit" form="logout-form" class="link link-hover text-base-content/70 text-left">{% t nav.logout %}</button>
         </div>
       </aside>
@@ -118,28 +82,19 @@
 
     <!-- Bottom bar (phone) -->
     <nav class="lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-4 bg-base-100 border-t border-base-300 pt-1 text-[11px]" style="padding-bottom: max(0.4rem, env(safe-area-inset-bottom));" aria-label="{% t nav.main %}">
-      <a href="/emails" class="flex flex-col items-center gap-0.5 py-1 {% if active-nav = :emails %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16v12H4z"/><path d="m4 7 8 6 8-6"/></svg><span>{% t nav.emails %}</span></a>
-      <a href="/categories" class="flex flex-col items-center gap-0.5 py-1 {% if active-nav = :categories %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h7v7H4zM13 5h7v7h-7zM4 14h7v5H4zM13 14h7v5h-7z"/></svg><span>{% t nav.categories %}</span></a>
-      <a href="/model" class="flex flex-col items-center gap-0.5 py-1 {% if active-nav = :model %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><circle cx="12" cy="12" r="5"/></svg><span>{% t nav.model %}</span></a>
+      <a href="/emails" class="flex flex-col items-center gap-0.5 py-1 {% if active-nav = :emails %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" aria-hidden="true"><use href="#icon-emails"/></svg><span>{% t nav.emails %}</span></a>
+      <a href="/categories" class="flex flex-col items-center gap-0.5 py-1 {% if active-nav = :categories %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" aria-hidden="true"><use href="#icon-categories"/></svg><span>{% t nav.categories %}</span></a>
+      <a href="/model" class="flex flex-col items-center gap-0.5 py-1 {% if active-nav = :model %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" aria-hidden="true"><use href="#icon-model"/></svg><span>{% t nav.model %}</span></a>
       <details class="dropdown dropdown-top dropdown-end" id="more-menu">
         <summary class="flex flex-col items-center gap-0.5 py-1 list-none cursor-pointer {% if more-active? %}text-primary font-semibold{% else %}text-base-content/70{% endif %}"><svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg><span>{% t nav.more %}</span></summary>
         <div class="dropdown-content bg-base-100 rounded-box shadow-lg border border-base-300 w-56 p-2 mb-2 flex flex-col gap-2">
           <ul class="menu menu-sm w-full p-0">
-          <li><a href="/admin/connections" class="{% if active-nav = :accounts %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14c2 .7 3 2.8 3 6"/></svg>{% t nav.accounts %}</a></li>
-          <li><a href="/statistics" class="{% if active-nav = :statistics %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>{% t nav.statistics %}</a></li>
-          <li><a href="/admin" class="{% if active-nav = :system %}menu-active{% endif %}"><svg class="size-4 opacity-70" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1c.6.5 1.3.9 2 1.2L10 21h4l.5-2.6c.7-.3 1.4-.7 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg>{% t nav.system %}</a></li>
+          <li><a href="/admin/connections" class="{% if active-nav = :accounts %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-accounts"/></svg>{% t nav.accounts %}</a></li>
+          <li><a href="/statistics" class="{% if active-nav = :statistics %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-statistics"/></svg>{% t nav.statistics %}</a></li>
+          <li><a href="/admin" class="{% if active-nav = :system %}menu-active{% endif %}"><svg class="size-4 opacity-70" aria-hidden="true"><use href="#icon-system"/></svg>{% t nav.system %}</a></li>
             <li><button type="submit" form="logout-form">{% t nav.logout %}</button></li>
           </ul>
-          <div class="px-2 pb-1"><form action="/ui-language" method="post" class="flex items-center gap-2">
-            <label for="ui-language-more" class="text-xs text-base-content/60">{% t shell.language %}</label>
-            <input type="hidden" name="redirect-url" value="">
-            <select id="ui-language-more" name="ui-language" class="select select-xs w-auto" onchange="plaunaSwitchLanguage(this)">
-              <option value="auto" {% if ui-language = "auto" %}selected{% endif %}>{% t shell.language-auto %}</option>
-              <option value="de" {% if ui-language = "de" %}selected{% endif %}>Deutsch</option>
-              <option value="en" {% if ui-language = "en" %}selected{% endif %}>English</option>
-            </select>
-            <noscript><button class="btn btn-xs" type="submit">OK</button></noscript>
-          </form></div>
+          <div class="px-2 pb-1">{% include "language-switch.html" with select-id="ui-language-more" %}</div>
         </div>
       </details>
     </nav>
@@ -156,18 +111,6 @@
       </div>
       {% endfor %}
     </div>
-    <script>
-      document.querySelectorAll('.toast [data-sticky="false"]').forEach(function (toast) {
-        setTimeout(function () { toast.remove(); }, 8000);
-      });
-    </script>
     {% endif %}
-    <script>
-      // The phone's "More" menu closes when tapping elsewhere.
-      document.addEventListener('click', function (event) {
-        var more = document.getElementById('more-menu');
-        if (more && more.open && !more.contains(event.target)) { more.open = false; }
-      });
-    </script>
   </body>
 </html>

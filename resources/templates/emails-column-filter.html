@@ -1,0 +1,29 @@
+<!-- A column header of the e-mail list: the column's name and, once "Filter" was pressed, its
+     checklist. Parameters: column, parameter (the request parameter of the selection), texts (the
+     column's entry of column-texts), active, chip and badge (the column's filter state from page). -->
+<span class="inline-flex items-center gap-1 group-data-[filters=on]:hidden">{{texts.label}}{% if active %}<span class="badge badge-primary badge-xs" title="{{chip}}">{{badge}}</span>{% endif %}</span>
+<details class="dropdown hidden group-data-[filters=on]:inline-block">
+  <summary class="btn btn-xs gap-1 {% if active %}btn-primary{% else %}btn-ghost border border-base-300{% endif %}">
+    {{texts.label}}{% if active %} <span class="badge badge-xs" title="{{chip}}">{{badge}}</span>{% endif %}
+    <span aria-hidden="true">▾</span>
+  </summary>
+  <div class="dropdown-content menu bg-base-100 rounded-box shadow-lg border border-base-300 z-20 w-96 max-w-[90vw] max-md:fixed max-md:inset-x-3 max-md:w-auto max-md:max-w-none min-w-0 overflow-hidden p-3 font-normal normal-case" data-column="{{column}}" data-parameter="{{parameter}}">
+    {% if texts.search %}
+    <input type="text" class="input input-sm mb-2 w-full" placeholder="{{texts.search}}" aria-label="{{texts.search}}" data-checklist-search disabled>
+    {% endif %}
+    <label class="flex items-center gap-2 pb-2 mb-2 border-b border-base-300">
+      <input type="checkbox" class="checkbox checkbox-sm shrink-0" data-checklist-master disabled>
+      <span class="font-semibold">{% if texts.search %}{% t list.select-all-visible %}{% else %}{% t list.select-all %}{% endif %}</span>
+    </label>
+    <div id="{{column}}-checklist" class="max-h-56 overflow-y-auto overflow-x-hidden flex flex-col gap-1 w-full max-w-full min-w-0" data-checklist-options></div>
+    <p class="text-xs opacity-70 mt-1 whitespace-normal" role="status" data-checklist-status
+       data-loading="{% t list.options-loading %}" data-error="{% t list.options-error %}"
+       data-empty="{% t list.options-empty %}" data-truncated="{{texts.truncated}}"></p>
+    <button class="btn btn-ghost btn-xs self-start" type="button" data-checklist-retry hidden>{% t list.options-retry %}</button>
+    <div class="grid grid-cols-3 gap-1 mt-2 w-full max-w-full min-w-0">
+      <button class="btn btn-primary btn-xs w-full min-w-0" type="submit" form="page-form" data-checklist-apply disabled>{% t list.apply %}</button>
+      <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" data-checklist-reset disabled>{% t list.reset %}</button>
+      <button class="btn btn-ghost btn-xs w-full min-w-0" type="button" data-checklist-cancel>{% t list.cancel %}</button>
+    </div>
+  </div>
+</details>

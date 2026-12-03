@@ -287,11 +287,13 @@
                                        :to-keys-none "true"
                                        :category-ids ["n-a"]}
                                    {:categories []})]
-      ;; Main form plus four pagination forms above and below the table.
-      (is (= 9 (count (re-seq #"name=\"subject-values\" value=\"Bill &amp; receipt\"" html))))
-      (is (= 9 (count (re-seq #"name=\"from-keys-exclude\" value=\"sender-1\"" html))))
-      (is (= 9 (count (re-seq #"name=\"to-keys-none\" value=\"true\"" html))))
-      (is (= 9 (count (re-seq #"name=\"category-ids\" value=\"n-a\"" html))))
+      ;; Main form plus the pagination form above and below the table.
+      (is (= 3 (count (re-seq #"name=\"subject-values\" value=\"Bill &amp; receipt\"" html))))
+      (is (= 3 (count (re-seq #"name=\"from-keys-exclude\" value=\"sender-1\"" html))))
+      (is (= 3 (count (re-seq #"name=\"to-keys-none\" value=\"true\"" html))))
+      (is (= 3 (count (re-seq #"name=\"category-ids\" value=\"n-a\"" html))))
+      (is (re-find #"name=\"page\" value=\"1\" title=\"First page\"" html) "Each pagination button sends its page")
+      (is (re-find #"name=\"page\" value=\"3\" title=\"Next page\"" html))
       (is (str/includes? html "data-column=\"from\" data-parameter=\"from-keys\""))
       (is (str/includes? html "aria-label=\"Search senders\""))
       (is (str/includes? html "data-checklist-options></div>")))))
@@ -319,9 +321,11 @@
       (is (str/includes? html "grid grid-cols-3 gap-1 mt-2 w-full max-w-full min-w-0"))
       (is (str/includes? html "id=\"missing-email-category-dialog\" role=\"dialog\""))
       (is (str/includes? html "The e-mail was not found on the mail server. Change its category anyway?"))
-      (is (str/includes? html "answerMissingEmailCategory(false)\">No"))
-      (is (str/includes? html "answerMissingEmailCategory(true)\">Yes"))
-      (is (str/includes? html "fields.force = 'true'"))
+      (is (str/includes? html "data-missing-answer=\"no\">No"))
+      (is (str/includes? html "data-missing-answer=\"yes\">Yes"))
+      (is (str/includes? html "/js/emails.js"))
+      (is (str/includes? (slurp (clojure.java.io/resource "public/js/plauna.js")) "fields.force = 'true'")
+          "Changing the category anyway sends force")
       (is (str/includes? html ">Apply</button>"))
       (is (str/includes? html ">Reset</button>"))
       (is (str/includes? html ">Cancel</button>"))
