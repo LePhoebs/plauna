@@ -499,24 +499,16 @@
   [zone]
   [:year [:timestampadd :second [:+ :date [:inline (new-year-offset-seconds zone)]] [:inline "1970-01-01"]]])
 
-(defonce ^:private email-category-locks (atom {}))
+(def ^:private email-category-locks
+  "Fixed lock stripes: two e-mails rarely share one, and nothing has to be cleaned up. Locks are only
+   ever nested for the same message, and Java monitors are reentrant."
+  (vec (repeatedly 256 #(Object.))))
 
 (defn with-email-category-lock
-  "Serialize category saves and the final retention check and move for the same message.
-   Keep a lock only while it has a holder or waiters."
+  "Serialize category saves and the final retention check and move for the same message."
   [message-id f]
-  (let [locks (swap! email-category-locks update message-id
-                     (fn [{:keys [lock users]}]
-                       {:lock (or lock (Object.)) :users (inc (or users 0))}))
-        lock (get-in locks [message-id :lock])]
-    (try
-      (locking lock (f))
-      (finally
-        (swap! email-category-locks
-               (fn [active]
-                 (if (= 1 (get-in active [message-id :users]))
-                   (dissoc active message-id)
-                   (update-in active [message-id :users] dec))))))))
+  (locking (nth email-category-locks (mod (hash message-id) (count email-category-locks)))
+    (f)))
 
 (defn- update-metadata-on [connectable message_id category cat-confidence language lang-confidence]
   (let [now (epoch-seconds)]
