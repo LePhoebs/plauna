@@ -342,87 +342,79 @@
     (is (nil? (:move test-result))))
   "Existing emails are not re-categorized, re-saved, or moved when a folder parse sees them again.")
 
-(deftest read-emails-from-folder-continues-after-read-exception
-  (let [read-attempts (atom [])
-        saved-subjects (atom [])
-        client (reify int/EmailClient
-                 (open-folder-for-bulk-read [_ _ _]
-                   {:message-count 3 :connection-id "test-connection" :folder :test-folder})
-                 (close-folder-for-bulk-read [_ _] nil)
-                 (current-folder-name [_ folder] (str folder))
-                 (nth-message-id-from-folder [_ _ _] nil)
-                 (nth-email-from-folder [_ n _]
-                   (swap! read-attempts conj n)
-                   (if (= n 2)
-                     (throw (ex-info "failed to read message" {:n n}))
-                     {:email {:header {:subject (str "email-" n)}} :message n})))
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ _] nil)
-             (save-email [_ email] (swap! saved-subjects conj (-> email :header :subject)))
-             (update-email-folder [_ _ _] nil))]
-    (is (= 3 (app/read-emails-from-folder {} "Newsletter" {:move? false} {:client client :analyzer analyzer :db db})))
-    (let [deadline (+ (System/currentTimeMillis) 1000)]
-      (loop []
-        (when (and (< (count @saved-subjects) 2)
-                   (< (System/currentTimeMillis) deadline))
-          (Thread/sleep 10)
-          (recur))))
-    ;; Sequence numbers are processed high -> low so that moving/expunging a message never shifts the
-    ;; numbers of messages not yet processed. Message 2 throws on read and is skipped; 3 and 1 succeed.
-    (is (= [3 2 1] @read-attempts))
-    (is (= ["email-3" "email-1"] @saved-subjects))))
-
-(deftest read-emails-from-folder-limit-reads-only-most-recent
-  (let [read-attempts (atom [])
-        saved-subjects (atom [])
-        client (reify int/EmailClient
-                 (open-folder-for-bulk-read [_ _ _]
-                   {:message-count 10 :connection-id "test-connection" :folder :test-folder})
-                 (close-folder-for-bulk-read [_ _] nil)
-                 (current-folder-name [_ folder] (str folder))
-                 (nth-message-id-from-folder [_ _ _] nil)
-                 (nth-email-from-folder [_ n _]
-                   (swap! read-attempts conj n)
-                   {:email {:header {:subject (str "email-" n)}} :message n}))
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ _] nil)
-             (save-email [_ email] (swap! saved-subjects conj (-> email :header :subject)))
-             (update-email-folder [_ _ _] nil))]
-    (is (= 10 (app/read-emails-from-folder {} "INBOX" {:move? false :limit 3} {:client client :analyzer analyzer :db db})))
-    (let [deadline (+ (System/currentTimeMillis) 1000)]
-      (loop []
-        (when (and (< (count @saved-subjects) 3)
-                   (< (System/currentTimeMillis) deadline))
-          (Thread/sleep 10)
-          (recur))))
-    ;; Only the 3 most recent (highest) sequence numbers are read, still high -> low, and everything
-    ;; below the window (7..1) is left untouched.
-    (is (= [10 9 8] @read-attempts))
-    (is (= ["email-10" "email-9" "email-8"] @saved-subjects)))
-  "With :limit N, only the N most recent messages (highest sequence numbers) are processed — the reconnect back-fill's bounded catch-up.")
-
 (defn- batch-test-client
   "A folder of message-count messages whose Message-IDs are id-<n>. Full reads are recorded in
-   full-reads; Message-ID lookups in id-reads."
-  [message-count full-reads id-reads]
-  (reify int/EmailClient
-    (open-folder-for-bulk-read [_ _ _]
-      {:message-count message-count :connection-id "test-connection" :folder :test-folder})
-    (close-folder-for-bulk-read [_ _] nil)
-    (current-folder-name [_ folder] (str folder))
-    (nth-message-id-from-folder [_ n _]
-      (swap! id-reads conj n)
-      (str "id-" n))
-    (nth-email-from-folder [_ n _]
-      (swap! full-reads conj n)
-      {:email {:header {:message-id (str "id-" n) :subject (str "email-" n)}} :message n})))
+   full-reads, Message-ID lookups in id-reads; looking up the Message-ID of a number in failing throws."
+  ([message-count full-reads id-reads] (batch-test-client message-count full-reads id-reads #{}))
+  ([message-count full-reads id-reads failing]
+   (reify int/EmailClient
+     (open-folder-for-bulk-read [_ _ _]
+       {:message-count message-count :connection-id "test-connection" :folder :test-folder})
+     (close-folder-for-bulk-read [_ _] nil)
+     (current-folder-name [_ folder] (str folder))
+     (nth-message-id-from-folder [_ n _]
+       (swap! id-reads conj n)
+       (when (contains? failing n) (throw (ex-info "Failed to load IMAP envelope" {})))
+       (str "id-" n))
+     (nth-message-identity-from-folder [_ n _] {:uid (* 100 n) :message-id nil :subject (str "subject-" n)})
+     (nth-email-from-folder [_ n _]
+       (swap! full-reads conj n)
+       {:email {:header {:message-id (str "id-" n) :subject (str "email-" n)}} :message n}))))
 
 (defn- await-summary [summary]
   (deref summary 2000 ::timeout))
+
+(defn- analyzer-assigning
+  "An analyzer that gives every e-mail the category (nil: none)."
+  [category]
+  (reify int/Analyzer (enrich-email [_ email] (assoc email :metadata {:category category}))))
+
+(defn- recording-db
+  "A database for a folder parse: the Message-IDs in known count as stored. Saved Message-IDs, recorded
+   folders, batch members and failures are collected in the atoms given (each optional)."
+  [{:keys [known saved folders batch failures] :or {known #{}}}]
+  (reify int/DB
+    (fetch-email-category-state [_ message-id] (when (contains? known message-id) {}))
+    (save-email [_ email] (some-> saved (swap! conj (-> email :header :message-id))))
+    (update-email-folder [_ message-id folder] (some-> folders (swap! conj [message-id folder])))
+    (record-parse-batch-email [_ batch-id message-id] (some-> batch (swap! conj [batch-id message-id])))
+    (record-parse-failure [_ failure] (some-> failures (swap! conj failure)))))
+
+(deftest a-message-that-cannot-be-read-is-recorded-and-the-run-goes-on
+  (let [full-reads (atom [])
+        id-reads (atom [])
+        saved (atom [])
+        failures (atom [])
+        summary (promise)]
+    (app/read-emails-from-folder {} "INBOX" {:move? false :on-complete #(deliver summary %)}
+                                 {:client (batch-test-client 3 full-reads id-reads #{2})
+                                  :analyzer (analyzer-assigning nil)
+                                  :db (recording-db {:saved saved :failures failures})})
+    (let [result (await-summary summary)]
+      ;; Sequence numbers are processed high -> low so that moving/expunging a message never shifts the
+      ;; numbers of messages not yet processed.
+      (is (= [3 2 1] @id-reads))
+      (is (= ["id-3" "id-1"] @saved) "The unreadable message is skipped, the others are saved")
+      (is (= 1 (:errors result)))
+      (is (= [{:connection-id "test-connection" :folder "INBOX" :uid 200 :message-number 2 :message-id nil
+               :subject "subject-2" :error "Failed to load IMAP envelope"}]
+             @failures)
+          "The failed message is recorded with UID, subject and the error text"))))
+
+(deftest read-emails-from-folder-limit-reads-only-most-recent
+  (let [full-reads (atom [])
+        saved (atom [])
+        summary (promise)]
+    (is (= 10 (app/read-emails-from-folder {} "INBOX" {:move? false :limit 3 :on-complete #(deliver summary %)}
+                                           {:client (batch-test-client 10 full-reads (atom []))
+                                            :analyzer (analyzer-assigning nil)
+                                            :db (recording-db {:saved saved})})))
+    (await-summary summary)
+    ;; Only the 3 most recent (highest) sequence numbers are read, still high -> low, and everything
+    ;; below the window (7..1) is left untouched.
+    (is (= [10 9 8] @full-reads))
+    (is (= ["id-10" "id-9" "id-8"] @saved)))
+  "With :limit N, only the N most recent messages (highest sequence numbers) are processed — the reconnect back-fill's bounded catch-up.")
 
 (deftest read-emails-from-folder-batch-size-stops-after-n-new-emails
   (let [full-reads (atom [])
@@ -430,15 +422,10 @@
         saved (atom [])
         recorded-folders (atom [])
         summary (promise)
-        client (batch-test-client 10 full-reads id-reads)
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category "test"})))
-        db (reify int/DB
-             (fetch-email-category-state [_ _] nil)
-             (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
-             (update-email-folder [_ message-id folder] (swap! recorded-folders conj [message-id folder])))]
+        client (batch-test-client 10 full-reads id-reads)]
     (is (= 10 (app/read-emails-from-folder {} "Old" {:move? false :batch-size 3 :on-complete #(deliver summary %)}
-                                           {:client client :analyzer analyzer :db db})))
+                                           {:client client :analyzer (analyzer-assigning "test")
+                                            :db (recording-db {:saved saved :folders recorded-folders})})))
     (let [result (await-summary summary)]
       (is (= [10 9 8] @full-reads) "Only the first three (newest) unknown messages are read in full")
       (is (= ["id-10" "id-9" "id-8"] @saved))
@@ -453,16 +440,10 @@
         id-reads (atom [])
         recorded (atom [])
         summary (promise)
-        client (batch-test-client 5 full-reads id-reads)
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ message-id] (when (= "id-4" message-id) {}))
-             (save-email [_ _] nil)
-             (record-parse-batch-email [_ batch-id message-id] (swap! recorded conj [batch-id message-id]))
-             (update-email-folder [_ _ _] nil))]
+        client (batch-test-client 5 full-reads id-reads)]
     (app/read-emails-from-folder {} "Old" {:move? false :batch-size 2 :batch-id "run-1" :on-complete #(deliver summary %)}
-                                 {:client client :analyzer analyzer :db db})
+                                 {:client client :analyzer (analyzer-assigning nil)
+                                  :db (recording-db {:known #{"id-4"} :batch recorded})})
     (await-summary summary)
     (is (= [["run-1" "id-5"] ["run-1" "id-3"]] @recorded)
         "Only e-mails this run saved are recorded; the known one is skipped and the batch stops after two"))
@@ -495,17 +476,11 @@
         id-reads (atom [])
         saved (atom [])
         summary (promise)
-        client (batch-test-client 10 full-reads id-reads)
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        ;; The previous batch already stored the four newest messages.
-        known #{"id-10" "id-9" "id-8" "id-7"}
-        db (reify int/DB
-             (fetch-email-category-state [_ message-id] (when (contains? known message-id) {}))
-             (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
-             (update-email-folder [_ _ _] nil))]
+        client (batch-test-client 10 full-reads id-reads)]
     (app/read-emails-from-folder {} "Old" {:move? false :batch-size 3 :on-complete #(deliver summary %)}
-                                 {:client client :analyzer analyzer :db db})
+                                 {:client client :analyzer (analyzer-assigning nil)
+                                  ;; The previous batch already stored the four newest messages.
+                                  :db (recording-db {:known #{"id-10" "id-9" "id-8" "id-7"} :saved saved})})
     (let [result (await-summary summary)]
       (is (= [10 9 8 7 6 5 4] @id-reads) "Every visited message is identified by its Message-ID first")
       (is (= [6 5 4] @full-reads) "Known messages are never downloaded in full")
@@ -518,15 +493,9 @@
   (let [full-reads (atom [])
         id-reads (atom [])
         summary (promise)
-        client (batch-test-client 4 full-reads id-reads)
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ message-id] (when (= "id-2" message-id) {}))
-             (save-email [_ _] nil)
-             (update-email-folder [_ _ _] nil))]
+        client (batch-test-client 4 full-reads id-reads)]
     (app/read-emails-from-folder {} "Old" {:move? false :on-complete #(deliver summary %)}
-                                 {:client client :analyzer analyzer :db db})
+                                 {:client client :analyzer (analyzer-assigning nil) :db (recording-db {:known #{"id-2"}})})
     (let [result (await-summary summary)]
       (is (= [4 3 1] @full-reads))
       (is (= {:processed 3 :skipped 1 :errors 0 :examined 4 :remaining 0 :batch-size nil}
@@ -570,12 +539,8 @@
         summary (promise)
         ;; 3 and 4 were moved into the folder later, so they sit between messages the search does not match.
         client (since-test-client 12 [3 4 10 11 12] searched full-reads prefetches)
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ message-id] (when (= "id-11" message-id) {}))
-             (save-email [_ email] (swap! saved conj (-> email :header :message-id)))
-             (update-email-folder [_ _ _] nil))
+        analyzer (analyzer-assigning nil)
+        db (recording-db {:known #{"id-11"} :saved saved})
         today (java.time.LocalDate/now (java.time.ZoneId/of "UTC"))]
     (is (= 12 (app/read-emails-from-folder {} "INBOX" {:move? false :since-days 7 :on-complete #(deliver summary %)}
                                            {:client client :analyzer analyzer :db db :time-zone "UTC"}))
@@ -593,12 +558,8 @@
   (let [full-reads (atom [])
         summary (promise)
         client (since-test-client 20 [5 6 7 8 9] (atom []) full-reads (atom []))
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ _] nil)
-             (save-email [_ _] nil)
-             (update-email-folder [_ _ _] nil))]
+        analyzer (analyzer-assigning nil)
+        db (recording-db {})]
     (app/read-emails-from-folder {} "INBOX" {:move? false :since-days 3 :batch-size 2 :on-complete #(deliver summary %)}
                                  {:client client :analyzer analyzer :db db :time-zone "UTC"})
     (let [result (await-summary summary)]
@@ -611,12 +572,8 @@
   (let [full-reads (atom [])
         summary (promise)
         client (since-test-client 20 [5 6 7 8 9] (atom []) full-reads (atom []))
-        analyzer (reify int/Analyzer
-                   (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ _] nil)
-             (save-email [_ _] nil)
-             (update-email-folder [_ _ _] nil))]
+        analyzer (analyzer-assigning nil)
+        db (recording-db {})]
     (app/read-emails-from-folder {} "INBOX" {:move? false :since-days 3 :limit 2 :on-complete #(deliver summary %)}
                                  {:client client :analyzer analyzer :db db :time-zone "UTC"})
     (await-summary summary)
@@ -1066,30 +1023,6 @@
     (is (= ["conn-1" "conn-1"] (mapv #(-> % :metadata :connection-id) @saved))
         "Both the automatic and the assigned-category path store the account id")
     (is (= "test" (-> @saved first :metadata :category)) "The rest of the metadata is untouched")))
-
-(deftest read-emails-from-folder-records-failures-with-their-identity
-  (let [recorded (atom [])
-        summary (promise)
-        client (reify int/EmailClient
-                 (open-folder-for-bulk-read [_ _ _] {:message-count 3 :connection-id "conn-1" :folder :f})
-                 (close-folder-for-bulk-read [_ _] nil)
-                 (current-folder-name [_ folder] (str folder))
-                 (nth-message-id-from-folder [_ n _] (if (= n 2) (throw (ex-info "Failed to load IMAP envelope" {})) (str "id-" n)))
-                 (nth-message-identity-from-folder [_ n _] {:uid (* 100 n) :message-id nil :subject (str "subject-" n)})
-                 (nth-email-from-folder [_ n _] {:email {:header {:message-id (str "id-" n)}} :message n}))
-        analyzer (reify int/Analyzer (enrich-email [_ email] (assoc email :metadata {:category nil})))
-        db (reify int/DB
-             (fetch-email-category-state [_ _] nil)
-             (save-email [_ _] nil)
-             (update-email-folder [_ _ _] nil)
-             (resolve-parse-failures [_ _ _ _ _] nil)
-             (record-parse-failure [_ failure] (swap! recorded conj failure)))]
-    (app/read-emails-from-folder {} "INBOX" {:move? false :on-complete #(deliver summary %)} {:client client :analyzer analyzer :db db})
-    (let [result (await-summary summary)]
-      (is (= 1 (:errors result)))
-      (is (= [{:connection-id "conn-1" :folder "INBOX" :uid 200 :message-number 2 :message-id nil :subject "subject-2" :error "Failed to load IMAP envelope"}]
-             @recorded)
-          "The failed message is recorded with UID, subject and the error text"))))
 
 (deftest retry-failed-messages-handles-recovered-gone-and-still-failing-messages
   (let [saved (atom [])
