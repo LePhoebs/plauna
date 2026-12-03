@@ -23,6 +23,7 @@
             [plauna.i18n :as i18n]
             [plauna.preferences :as p]
             [plauna.settings :as settings]
+            [plauna.util.async :as async-utils]
             [ring.adapter.jetty :as jetty]
             [ring.middleware.keyword-params :refer [wrap-keyword-params]]
             [ring.middleware.multipart-params :refer [wrap-multipart-params]]
@@ -35,7 +36,7 @@
   (:import [java.net ServerSocket]
            [java.time Duration Instant LocalTime ZonedDateTime ZoneId]
            [java.util UUID]
-           [java.util.concurrent ExecutorService Executors ScheduledExecutorService ThreadFactory TimeUnit]
+           [java.util.concurrent ExecutorService Executors ScheduledExecutorService TimeUnit]
            [java.util.concurrent.locks ReentrantLock]
            [org.eclipse.jetty.server Server]
            [org.eclipse.jetty.util.thread QueuedThreadPool]))
@@ -934,12 +935,6 @@
               "Automatic model training failed. Plauna will try again at the next scheduled time.")
       false)))
 
-(defn- training-thread-factory []
-  (reify ThreadFactory
-    (newThread [_ runnable]
-      (doto (Thread. ^Runnable runnable "plauna-training-scheduler")
-        (.setDaemon true)))))
-
 (defn daily-training-delay-millis
   "Milliseconds from now until the next required daily training. If today's configured time has
    passed and no successful run was recorded for it, return zero so a restart catches it up."
@@ -1002,7 +997,7 @@
     (if-let [^ScheduledExecutorService existing @training-scheduler]
       existing
       (let [^ScheduledExecutorService executor
-            (Executors/newSingleThreadScheduledExecutor (training-thread-factory))]
+            (Executors/newSingleThreadScheduledExecutor (async-utils/daemon-thread-factory "plauna-training-scheduler"))]
         (try
           (reset! training-scheduler executor)
           (schedule-next-daily-training! executor true)
@@ -1039,12 +1034,6 @@
 (defonce ^:private retention-running (atom false))
 
 (defonce ^:private retention-scheduler (atom nil))
-
-(defn- retention-thread-factory []
-  (reify ThreadFactory
-    (newThread [_ runnable]
-      (doto (Thread. ^Runnable runnable "plauna-retention-scheduler")
-        (.setDaemon true)))))
 
 (defn retention-summary-text [{:keys [archived trashed protected skipped missing elsewhere failed offline no-trash no-holding-folder]}]
   (st/join ", " (remove nil? [(when (pos? (or archived 0)) (str archived " moved to the holding folder"))
@@ -1125,7 +1114,7 @@
   []
   (locking retention-scheduler
     (or @retention-scheduler
-        (let [^ScheduledExecutorService executor (Executors/newSingleThreadScheduledExecutor (retention-thread-factory))]
+        (let [^ScheduledExecutorService executor (Executors/newSingleThreadScheduledExecutor (async-utils/daemon-thread-factory "plauna-retention-scheduler"))]
           (.scheduleWithFixedDelay executor ^Runnable (fn [] (run-retention!))
                                    (long (* 60 retention-initial-delay-minutes))
                                    (long (* 3600 retention-interval-hours))

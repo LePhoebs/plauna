@@ -9,6 +9,7 @@
    [plauna.application :as app]
    [plauna.core.email :as core-email]
    [plauna.core.flags :as flags]
+   [plauna.util.async :as async-utils]
    [clojure.core.async :as async])
   (:import
    (plauna.core.email Header Body-Part Participant Email)
@@ -22,7 +23,7 @@
    (java.time LocalDate ZoneId)
    (java.util Date Properties UUID)
    (org.eclipse.angus.mail.imap IdleManager IMAPStore)
-   (java.util.concurrent Executors ExecutorService TimeUnit ScheduledExecutorService ScheduledFuture ThreadFactory)))
+   (java.util.concurrent Executors ExecutorService TimeUnit ScheduledExecutorService ScheduledFuture)))
 
 (set! *warn-on-reflection* true)
 
@@ -1410,10 +1411,7 @@
   ;; Shared by every connection's IdleManager, which only uses it to run its selector loop. One pool
   ;; instead of one per connect avoids leaking a thread pool on every (re)connect; daemon threads never
   ;; keep the JVM alive after the shutdown hook.
-  (Executors/newCachedThreadPool
-   (reify ThreadFactory
-     (newThread [_ runnable]
-       (doto (Thread. ^Runnable runnable "plauna-imap-idle") (.setDaemon true))))))
+  (Executors/newCachedThreadPool (async-utils/daemon-thread-factory "plauna-imap-idle")))
 
 (defn- new-idle-manager ^IdleManager [connection-config]
   (IdleManager. (config->session connection-config) idle-executor))

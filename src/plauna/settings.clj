@@ -52,6 +52,11 @@
 (defn fetch-setting [k]
   (get (load-settings) (keyword (name k))))
 
+(defn default
+  "The default of a setting, nil for one without."
+  [k]
+  (get defaults (keyword (name k))))
+
 (defn- coerce [k v]
   (let [d (get defaults (keyword (name k)))]
     (cond
@@ -60,25 +65,24 @@
       ;; Strip leading ":" from keywords serialised by Selmer (e.g. ":info" → "info").
       :else (let [s (str v)] (cond-> s (.startsWith s ":") (.substring 1))))))
 
-(defn update-setting! [k v]
-  ;; Loading and saving must be one critical section: the training scheduler can update its last-run
-  ;; timestamp while an administrator saves preferences, and neither update may overwrite the other.
-  (locking settings-lock
-    (save-settings! (assoc (load-settings) (keyword (name k)) (coerce k v)))))
-
-(defn update-settings!
-  "Atomically merge several already-validated values into settings.json. Used for security settings
-   that must not be observed or persisted in a partially updated state."
-  [updates]
-  (locking settings-lock
-    (save-settings! (merge (load-settings) updates))))
-
 (defn swap-settings!
   "Atomically replace settings.json with (f settings): read, change and write under one lock, so two
-   changes at the same time cannot both start from the same old value."
+   changes at the same time (the training scheduler recording its run while an administrator saves the
+   preferences, say) cannot both start from the same old value."
   [f]
   (locking settings-lock
     (save-settings! (f (load-settings)))))
+
+(defn update-setting!
+  "Store one value, converted to the type of its default."
+  [k v]
+  (swap-settings! #(assoc % (keyword (name k)) (coerce k v))))
+
+(defn update-settings!
+  "Merge several already-validated values into settings.json at once, so a security setting is never
+   stored half updated."
+  [updates]
+  (swap-settings! #(merge % updates)))
 
 (defn- random-session-key
   "A 16-character (16-byte) random string, suitable as an AES-128 key for the session cookie store."
