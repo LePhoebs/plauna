@@ -269,7 +269,9 @@
     (is (= 50 (:size (parse-fn {:size "50"}))) "A valid size is parsed")
     (is (= 1 (:page (parse-fn {:page ""}))) "A blank page falls back to the default")
     (is (= "true" (:subject-values-none (parse-fn {:subject-values-none "true"})))
-        "An explicitly empty checklist survives request parsing"))
+        "An explicitly empty checklist survives request parsing")
+    (is (= "run-1" (:batch (parse-fn {:batch "run-1"}))))
+    (is (nil? (:batch (parse-fn {})))))
   "Blank or non-numeric size/page parameters fall back to their defaults")
 
 (deftest wrap-authentication-allows-public-paths
@@ -405,12 +407,44 @@
     (is (= "INBOX" (:monitored-folder (server/connection-information "connection-2")))
         "A blank watched folder means INBOX")))
 
-(deftest folder-parse-summary-message-does-not-claim-the-whole-folder-for-a-since-days-batch
-  (let [period (server/folder-parse-summary-message {:folder "INBOX" :processed 2 :skipped 3 :errors 0 :remaining 0 :batch-size 50 :since-days 1})
-        whole (server/folder-parse-summary-message {:folder "INBOX" :processed 2 :skipped 3 :errors 0 :remaining 0 :batch-size 50})]
-    (is (str/includes? (:content period) "All e-mails of that period have been examined"))
-    (is (not (str/includes? (:content period) "The folder has been examined completely")))
-    (is (str/includes? (:content whole) "The folder has been examined completely") "Without a period the message is unchanged")))
+(deftest the-folder-parse-summary-explains-the-run
+  (doseq [[situation summary {:keys [type includes excludes starts-with] :as expected}]
+          [["a full batch says how to go on"
+            {:folder "Old" :processed 100 :skipped 250 :errors 0 :remaining 1234 :batch-size 100}
+            {:type :success :includes ["100 new e-mail(s)" "250 already stored" "1234 older e-mail(s) were not examined" "run the parse again"]}]
+           ["a finished batch" {:folder "Old" :processed 12 :skipped 88 :errors 0 :remaining 0 :batch-size 100}
+            {:includes ["examined completely"]}]
+           ["without a batch size the batch note is left out" {:folder "Old" :processed 1 :skipped 0 :errors 2 :remaining 0 :batch-size nil}
+            {:type :info :includes ["2 could not be read"] :excludes ["examined completely"]}]
+           ["a batch of a period does not claim the whole folder"
+            {:folder "INBOX" :processed 2 :skipped 3 :errors 0 :remaining 0 :batch-size 50 :since-days 1}
+            {:includes ["All e-mails of that period have been examined"] :excludes ["The folder has been examined completely"]}]
+           ["a batch without a period" {:folder "INBOX" :processed 2 :skipped 3 :errors 0 :remaining 0 :batch-size 50}
+            {:includes ["The folder has been examined completely"]}]
+           ["the period of a since-days run is named" {:folder "INBOX" :processed 3 :skipped 9 :errors 0 :remaining 0 :batch-size nil :since-days 7}
+            {:starts-with "Finished parsing INBOX (e-mails received in the last 7 days): 3 new e-mail(s) saved and categorized, 9 already stored"}]
+           ["a period of one day" {:folder "INBOX" :processed 0 :skipped 2 :errors 0 :remaining 0 :batch-size nil :since-days 1}
+            {:includes ["(e-mails received in the last day)"]}]
+           ["without a period" {:folder "INBOX" :processed 3 :skipped 9 :errors 0 :remaining 0 :batch-size nil}
+            {:starts-with "Finished parsing INBOX: 3 new"}]
+           ["new e-mails link to the batch review" {:folder "Old" :processed 3 :skipped 0 :errors 0 :remaining 0 :batch-size 100 :batch-id "run-1"}
+            {:link "/emails?batch=run-1" :link-text "Review this batch"}]
+           ["a run that saved nothing has nothing to review" {:folder "Old" :processed 0 :skipped 50 :errors 0 :remaining 0 :batch-size 100 :batch-id "run-2"}
+            {:link nil}]
+           ["an aborted run" {:folder "INBOX" :processed 3 :skipped 10 :errors 50 :remaining 800 :batch-size 100 :batch-id "b"
+                              :aborted "50 consecutive messages could not be read; the connection to the folder is probably lost"}
+            {:type :info :includes ["The run was 50 consecutive messages could not be read" "800 e-mail(s) were not examined"]}]
+           ["the skips are explained" {:folder "Old" :processed 100 :skipped 71 :skipped-elsewhere 12 :errors 0 :remaining 4344 :batch-size 100 :batch-id "b"}
+            {:includes ["71 already stored e-mail(s) skipped (59 saved by earlier runs of this folder and still waiting to be moved, 12 duplicate(s) of e-mails stored from other folders)"]}]
+           ["re-categorized e-mails are named" {:folder "Trash" :processed 0 :skipped 5 :skipped-elsewhere 0 :recategorized 4 :errors 0 :remaining 0}
+            {:includes ["1 already stored e-mail(s) skipped" "4 already stored e-mail(s) given the chosen category"]}]]]
+    (let [message (server/folder-parse-summary-message summary)]
+      (when type (is (= type (:type message)) situation))
+      (doseq [text includes] (is (str/includes? (:content message) text) situation))
+      (doseq [text excludes] (is (not (str/includes? (:content message) text)) situation))
+      (when starts-with (is (str/starts-with? (:content message) starts-with) situation))
+      (when (contains? expected :link) (is (= (:link expected) (:link message)) situation))
+      (when (contains? expected :link-text) (is (= (:link-text expected) (:link-text message)) situation)))))
 
 (deftest oauth-start-stores-only-the-provider-id-in-the-browser-session
   (let [provider {:id 12
@@ -483,46 +517,12 @@
   (is (nil? (server/parse-batch-size "0")))
   (is (nil? (server/parse-batch-size "-3"))))
 
-(deftest folder-parse-summary-message-explains-the-next-step
-  (let [full-batch (server/folder-parse-summary-message {:folder "Old" :processed 100 :skipped 250 :errors 0 :remaining 1234 :batch-size 100})
-        finished (server/folder-parse-summary-message {:folder "Old" :processed 12 :skipped 88 :errors 0 :remaining 0 :batch-size 100})
-        with-errors (server/folder-parse-summary-message {:folder "Old" :processed 1 :skipped 0 :errors 2 :remaining 0 :batch-size nil})]
-    (is (= :success (:type full-batch)))
-    (is (str/includes? (:content full-batch) "100 new e-mail(s)"))
-    (is (str/includes? (:content full-batch) "250 already stored"))
-    (is (str/includes? (:content full-batch) "1234 older e-mail(s) were not examined"))
-    (is (str/includes? (:content full-batch) "run the parse again"))
-    (is (str/includes? (:content finished) "examined completely"))
-    (is (= :info (:type with-errors)))
-    (is (str/includes? (:content with-errors) "2 could not be read"))
-    (is (not (str/includes? (:content with-errors) "examined completely")) "No batch size: the batch note is left out")))
-
 (deftest parse-since-days-caps-absurd-look-backs
   ;; Otherwise it parses like parse-batch-size (see above).
   (is (= 30 (server/parse-since-days " 30 ")))
   (is (nil? (server/parse-since-days "")) "Blank means no time limit")
   (is (= server/max-since-days (server/parse-since-days "999999")) "A look-back beyond any mailbox is capped, not rejected")
   (is (nil? (server/parse-since-days "99999999999")) "A number that does not even fit an integer is no limit"))
-
-(deftest folder-parse-summary-message-names-the-period-of-a-since-days-run
-  (let [week (server/folder-parse-summary-message {:folder "INBOX" :processed 3 :skipped 9 :errors 0 :remaining 0 :batch-size nil :since-days 7})
-        day (server/folder-parse-summary-message {:folder "INBOX" :processed 0 :skipped 2 :errors 0 :remaining 0 :batch-size nil :since-days 1})
-        plain (server/folder-parse-summary-message {:folder "INBOX" :processed 3 :skipped 9 :errors 0 :remaining 0 :batch-size nil})]
-    (is (str/starts-with? (:content week) "Finished parsing INBOX (e-mails received in the last 7 days): 3 new e-mail(s) saved and categorized, 9 already stored"))
-    (is (str/includes? (:content day) "(e-mails received in the last day)"))
-    (is (str/starts-with? (:content plain) "Finished parsing INBOX: 3 new") "Without a period the message reads as before")))
-
-(deftest folder-parse-summary-message-links-to-the-batch-review
-  (let [with-emails (server/folder-parse-summary-message {:folder "Old" :processed 3 :skipped 0 :errors 0 :remaining 0 :batch-size 100 :batch-id "run-1"})
-        nothing-new (server/folder-parse-summary-message {:folder "Old" :processed 0 :skipped 50 :errors 0 :remaining 0 :batch-size 100 :batch-id "run-2"})]
-    (is (= "/emails?batch=run-1" (:link with-emails)))
-    (is (= "Review this batch" (:link-text with-emails)))
-    (is (nil? (:link nothing-new)) "A run that saved nothing has nothing to review")))
-
-(deftest emails-template-accepts-the-batch-parameter
-  (let [parse-fn (server/template->request-parameters server/emails-template)]
-    (is (= "run-1" (:batch (parse-fn {:batch "run-1"}))))
-    (is (nil? (:batch (parse-fn {}))))))
 
 (deftest training-percent-moves-through-collection-and-per-language-training
   (is (= 0 (server/training-percent {:status :running :phase :starting})))
@@ -680,40 +680,48 @@
     (is (= :alert (:type (server/model-switch-validation {:model "maxent" :confirmation "start training"}))))
     (is (nil? (server/model-switch-validation {:model "maxent" :confirmation "Start training"})))))
 
-(deftest folder-parse-summary-message-explains-an-aborted-run
-  (let [aborted (server/folder-parse-summary-message {:folder "INBOX" :processed 3 :skipped 10 :errors 50 :remaining 800 :batch-size 100 :batch-id "b"
-                                                       :aborted "50 consecutive messages could not be read; the connection to the folder is probably lost"})]
-    (is (= :info (:type aborted)))
-    (is (str/includes? (:content aborted) "The run was 50 consecutive messages could not be read"))
-    (is (str/includes? (:content aborted) "800 e-mail(s) were not examined"))))
-
-(deftest folder-parse-summary-message-explains-the-skips
-  (let [message (server/folder-parse-summary-message {:folder "Old" :processed 100 :skipped 71 :skipped-elsewhere 12 :errors 0 :remaining 4344 :batch-size 100 :batch-id "b"})]
-    (is (str/includes? (:content message) "71 already stored e-mail(s) skipped (59 saved by earlier runs of this folder and still waiting to be moved, 12 duplicate(s) of e-mails stored from other folders)"))))
-
 (deftest move-summary-message-names-what-was-moved
   (let [message (server/move-summary-message "the folder Old" {:moved 90 :total 95 :not-found 5 :failed 0 :uncategorized 3})]
     (is (= :info (:type message)))
     (is (str/includes? (:content message) "Moved 90 of 95 categorized e-mail(s) of the folder Old"))
     (is (str/includes? (:content message) "5 were not found"))))
 
-(deftest safe-redirect-path-rejects-backslash-protocol-relative-targets
-  (is (= "/emails" (server/safe-redirect-path "/emails" "/")))
-  (is (= "/" (server/safe-redirect-path "/" "/x")))
-  (is (= "/x" (server/safe-redirect-path "//evil.example" "/x")))
-  (is (= "/x" (server/safe-redirect-path "/\\evil.example" "/x")) "Browsers read /\\host as //host")
-  (is (= "/x" (server/safe-redirect-path "https://evil.example" "/x")))
-  (is (= "/x" (server/safe-redirect-path nil "/x"))))
+(deftest redirect-targets-stay-on-plauna
+  (doseq [[target fallback expected situation]
+          [["/emails" "/" "/emails" "A path of Plauna"]
+           ["/" "/x" "/" "The start page"]
+           ["/emails?page=2" "/fallback" "/emails?page=2" "A query string"]
+           ["//evil.example" "/x" "/x" "Protocol-relative"]
+           ["/\\evil.example" "/x" "/x" "Browsers read /\\host as //host"]
+           ["https://evil.example" "/x" "/x" "Another site"]
+           [nil "/x" "/x" "No target"]
+           ["/\t/evil.example" "/fallback" "/fallback" "Browsers strip the tab: //evil.example"]
+           ["/\n/evil.example" "/fallback" "/fallback" "A line break"]]]
+    (is (= expected (server/safe-redirect-path target fallback)) situation)))
 
 (deftest cross-site-state-changing-requests-are-recognised
-  (is (true? (server/cross-site-request? {:request-method :post :headers {"origin" "https://evil.example" "host" "plauna.example"}})))
-  (is (false? (server/cross-site-request? {:request-method :post :headers {"origin" "https://plauna.example" "host" "plauna.example"}})))
-  (is (false? (server/cross-site-request? {:request-method :post :headers {"origin" "https://plauna.example" "host" "plauna:8080" "x-forwarded-host" "plauna.example"}}))
-      "Behind a reverse proxy the forwarded host counts")
-  (is (false? (server/cross-site-request? {:request-method :get :headers {"origin" "https://evil.example" "host" "plauna.example"}})) "Reads are not judged")
-  (is (false? (server/cross-site-request? {:request-method :post :headers {"host" "plauna.example"}})) "Non-browser clients send no Origin"))
+  (doseq [[expected situation request]
+          [[true "Another origin" {:request-method :post :headers {"origin" "https://evil.example" "host" "plauna.example"}}]
+           [false "The same origin" {:request-method :post :headers {"origin" "https://plauna.example" "host" "plauna.example"}}]
+           [false "Behind a reverse proxy the forwarded host counts"
+            {:request-method :post :headers {"origin" "https://plauna.example" "host" "plauna:8080" "x-forwarded-host" "plauna.example"}}]
+           [false "Reads are not judged" {:request-method :get :headers {"origin" "https://evil.example" "host" "plauna.example"}}]
+           [false "Non-browser clients send no Origin" {:request-method :post :headers {"host" "plauna.example"}}]
+           [true "A referer from another site" {:request-method :post :headers {"referer" "https://other.example/page" "host" "plauna.example"}}]
+           [false "A referer of Plauna, host in other case" {:request-method :post :headers {"referer" "https://Plauna.example/emails" "host" "plauna.example"}}]
+           [false "Fetch metadata decides before Origin: a same-origin form under Referrer-Policy: no-referrer sends Origin: null"
+            {:request-method :post :headers {"sec-fetch-site" "same-origin" "origin" "null" "host" "plauna.example"}}]
+           [true "Another service under the same domain is refused"
+            {:request-method :post :headers {"sec-fetch-site" "same-site" "origin" "https://git.example" "host" "plauna.example"}}]
+           [false "A proxy that rewrites Host does not matter"
+            {:request-method :post :headers {"sec-fetch-site" "same-origin" "origin" "https://plauna.example" "host" "plauna:8080"}}]]]
+    (is (= expected (server/cross-site-request? request)) situation)))
 
-(deftest certificate-authenticated-cross-site-posts-are-refused
+(deftest cross-site-posts-are-refused-whoever-sends-them
+  (is (= 403 (:status ((server/wrap-authentication ok-handler)
+                       {:uri "/admin/categories/1" :request-method :post :session {}
+                        :headers {"origin" "https://evil.example" "host" "plauna.example"}})))
+      "Without a login")
   (with-redefs [auth/mtls-request-authorized? (constantly true)]
     (let [handler (server/wrap-authentication ok-handler)]
       (is (= 403 (:status (handler {:uri "/admin/categories" :request-method :post :session {}
@@ -970,11 +978,6 @@
       (is (= [["c1" [["cleared" :clear] ["to-parcels" "orange"]]]] @applied)
           "Only changed categories that involve a flag, and only e-mails whose location is known"))))
 
-(deftest redirect-targets-refuse-control-characters
-  (is (= "/fallback" (server/safe-redirect-path "/\t/evil.example" "/fallback")) "Browsers strip the tab: //evil.example")
-  (is (= "/fallback" (server/safe-redirect-path "/\n/evil.example" "/fallback")))
-  (is (= "/emails?page=2" (server/safe-redirect-path "/emails?page=2" "/fallback"))))
-
 (deftest only-one-event-bus-job-runs-at-a-time
   (let [claim! @#'server/claim-event-bus-job!
         release! @#'server/release-event-bus-job!]
@@ -984,15 +987,6 @@
       (is (= :busy (server/start-language-redetection!)) "A re-detection waits for the running import")
       (is (false? (claim! :mbox-import)))
       (finally (release!)))))
-
-(deftest a-referer-from-another-site-also-marks-a-cross-site-request
-  (is (true? (server/cross-site-request? {:request-method :post :headers {"referer" "https://other.example/page" "host" "plauna.example"}})))
-  (is (false? (server/cross-site-request? {:request-method :post :headers {"referer" "https://Plauna.example/emails" "host" "plauna.example"}}))))
-
-(deftest every-cross-site-post-is-refused
-  (let [handler (server/wrap-authentication (fn [_] {:status 200}))]
-    (is (= 403 (:status (handler {:request-method :post :uri "/admin/categories/1" :session {}
-                                  :headers {"origin" "https://evil.example" "host" "plauna.example"}}))))))
 
 (deftest session-cookies-are-secure-behind-https
   (let [handler (server/wrap-secure-session-cookie (fn [_] {:status 200 :headers {"Set-Cookie" ["ring-session=abc;Path=/;HttpOnly"]}}))]
@@ -1023,14 +1017,6 @@
 (deftest a-missing-confidence-is-not-an-error
   (is (= 1.0 (:category-confidence (server/params->update-request {:category "3"}))))
   (is (= 0.5 (:category-confidence (server/params->update-request {:category "3" :category-confidence "0.5"})))))
-
-(deftest fetch-metadata-decides-before-origin
-  (is (false? (server/cross-site-request? {:request-method :post :headers {"sec-fetch-site" "same-origin" "origin" "null" "host" "plauna.example"}}))
-      "A same-origin form under Referrer-Policy: no-referrer sends Origin: null")
-  (is (true? (server/cross-site-request? {:request-method :post :headers {"sec-fetch-site" "same-site" "origin" "https://git.example" "host" "plauna.example"}}))
-      "Another service under the same domain is refused")
-  (is (false? (server/cross-site-request? {:request-method :post :headers {"sec-fetch-site" "same-origin" "origin" "https://plauna.example" "host" "plauna:8080"}}))
-      "A proxy that rewrites Host does not matter"))
 
 (deftest a-stored-secret-is-not-sent-to-a-new-server
   (is (true? (server/secret-redirected? "" "stored" [["evil.example" "imap.example"]])))
@@ -1084,11 +1070,6 @@
         (is (= ["c1"] @deleted) "but its tokens are not sent to the new server")
         (put {:auth-provider "9"})
         (is (= ["c1" "c1"] @deleted) "nor to another provider")))))
-
-(deftest the-parse-summary-names-re-categorized-e-mails
-  (let [message (:content (server/folder-parse-summary-message {:folder "Trash" :processed 0 :skipped 5 :skipped-elsewhere 0 :recategorized 4 :errors 0 :remaining 0}))]
-    (is (str/includes? message "1 already stored e-mail(s) skipped"))
-    (is (str/includes? message "4 already stored e-mail(s) given the chosen category"))))
 
 (deftest anonymous-requests-cannot-upload
   (let [handler (server/wrap-authentication (fn [_] {:status 200}))]
