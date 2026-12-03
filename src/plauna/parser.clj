@@ -4,35 +4,28 @@
    [plauna.core.events :as events]
    [plauna.messaging :as messaging]
    [clojure.string :as st]
-   [clojure.java.io :refer [input-stream copy]]
+   [clojure.java.io :refer [input-stream]]
    [clojure.core.async :refer [chan sub] :as async]
    [taoensso.telemere :as t])
   (:import
    (java.io InputStream)
-   (org.apache.james.mime4j.stream MimeConfig$Builder Field)
-   (org.apache.james.mime4j.message MessageImpl MultipartImpl DefaultMessageBuilder BodyPart)
-   (org.apache.james.mime4j.dom Message Header TextBody BinaryBody Multipart)
+   (org.apache.james.mime4j.stream MimeConfig$Builder)
+   (org.apache.james.mime4j.message BodyPart DefaultMessageBuilder)
+   (org.apache.james.mime4j.dom Entity Message Header TextBody SingleBody Multipart)
    (org.apache.james.mime4j.dom.address Group Mailbox)))
 
 (set! *warn-on-reflection* true)
 
-(defn stream->bytes [is]
-  (let [baos (java.io.ByteArrayOutputStream.)]
-    (copy is baos)
-    (.toByteArray baos)))
-
-(defn uuid [^String name] (str (java.util.UUID/nameUUIDFromBytes (.getBytes name java.nio.charset.StandardCharsets/UTF_8))))
-
-(defn parse-participants [message-id type mailbox]
-  (cond (instance? Mailbox mailbox)
-        {:name (.getName ^Mailbox mailbox)
-         :address (.getAddress ^Mailbox mailbox)
-         :contact-key (uuid (str (.getName ^Mailbox mailbox) (.getAddress ^Mailbox mailbox)))
-         :message-id message-id
-         :type type}
-        (instance? Group mailbox) (map (fn [inner-mailbox] (parse-participants message-id type inner-mailbox)) (.getMailboxes ^Group mailbox))
-        :else (do (t/log! :error ["Wrong type of mailbox for participants" (class mailbox)])
-                  {:name "n/a" :address "n/a" :contact-key nil :message-id message-id :type type})))
+(defn parse-participants
+  "The participants an address stands for: one for a mailbox, one per mailbox of a group."
+  [message-id type address]
+  (if (instance? Mailbox address)
+    [{:name (.getName ^Mailbox address)
+      :address (.getAddress ^Mailbox address)
+      :contact-key (core-email/contact-key (.getName ^Mailbox address) (.getAddress ^Mailbox address))
+      :message-id message-id
+      :type type}]
+    (mapcat #(parse-participants message-id type %) (.getMailboxes ^Group address))))
 
 (defn message-id
   "The Message-ID of a parsed mbox message, or a stable synthetic one when the header is missing. A
@@ -50,40 +43,27 @@
                                            (when from (.getAddress ^Mailbox from))
                                            subject))))))
 
-(defn decode-body [^BinaryBody body]
-  ;; A text part the parser kept as binary: decode it like any text part without a usable charset
-  ;; (UTF-8 when valid, else Windows-1252; see core-email/decode-text). Fall back to empty on any failure.
-  (try (core-email/decode-text (stream->bytes (.getInputStream body)) nil)
-       (catch Exception e (t/log! {:level :error :error e} (.getMessage e)) "")))
+(defn- part-text
+  "The text of a single part's body. The bytes are decoded here instead of with getReader: mime4j reads
+   a part without a charset as US-ASCII and turns every umlaut into a replacement character (see
+   core-email/decode-text). A text part the parser kept as binary is decoded like one without a usable
+   charset, and yields an empty text when that fails."
+  [^SingleBody body]
+  (if (instance? TextBody body)
+    (core-email/decode-text (.readAllBytes (.getInputStream body)) (.getMimeCharset ^TextBody body))
+    (try (core-email/decode-text (.readAllBytes (.getInputStream body)) nil)
+         (catch Exception e (t/log! {:level :error :error e} (.getMessage e)) ""))))
 
-(defmulti parse-body-content (fn [body] (type body)))
-
-(defmethod parse-body-content TextBody [^TextBody text-body]
-  ;; Decode the bytes ourselves instead of using getReader: mime4j reads a part without a charset as
-  ;; US-ASCII and turns every umlaut into a replacement character (see core-email/decode-text).
-  (core-email/decode-text (stream->bytes (.getInputStream text-body)) (.getMimeCharset text-body)))
-
-(defmethod parse-body-content BinaryBody [^BinaryBody binary-body] (decode-body binary-body))
-
-(defmulti parse-body (fn [_ _ message] (type message)))
-
-(defmethod parse-body MessageImpl [message-id bodies ^Message message]
-  (let [body (.getBody message)]
-    (if (instance? MultipartImpl body)
-      (parse-body message-id bodies body)
-      (conj bodies
-            {:mime-type (.getMimeType message)
-             :charset (.getCharset message)
-             :message-id message-id
-             :transfer-encoding (.getContentTransferEncoding message)
-             :content (when (core-email/text-content? (.getMimeType message)) (parse-body-content body))
-             :content-disposition (.getDispositionType message)
-             :filename (.getFilename message)}))))
-
-(defmethod parse-body MultipartImpl [message-id bodies ^Multipart message]
-  (let [body-parts (.getBodyParts message)
-        results (conj bodies (mapv #(parse-body message-id bodies %) body-parts))]
-    results))
+(defn- entity-part
+  "The stored form of a single message or body part."
+  [message-id ^Entity entity]
+  {:mime-type (.getMimeType entity)
+   :charset (.getCharset entity)
+   :message-id message-id
+   :transfer-encoding (.getContentTransferEncoding entity)
+   :content (when (core-email/text-content? (.getMimeType entity)) (part-text (.getBody entity)))
+   :content-disposition (.getDispositionType entity)
+   :filename (.getFilename entity)})
 
 (defn- as-embedded-part
   "A part of a message attached to the e-mail (message/rfc822, e.g. a forwarded .eml): it belongs to
@@ -91,39 +71,23 @@
   [part]
   (assoc part :content-disposition "attachment"))
 
-(defmethod parse-body BodyPart [message-id bodies ^BodyPart body-part]
-  (let [body (.getBody body-part)]
-    (cond
-      (instance? MessageImpl body)
-      (conj bodies (mapv as-embedded-part (flatten (parse-body message-id [] body))))
+(defn- body-parts
+  "The parts of a message, multipart or body part in order, as one flat seq."
+  [message-id entity]
+  (if (instance? Multipart entity)
+    (mapcat #(body-parts message-id %) (.getBodyParts ^Multipart entity))
+    (let [body (.getBody ^Entity entity)]
+      (cond
+        (instance? Multipart body) (body-parts message-id body)
+        (and (instance? BodyPart entity) (instance? Message body)) (map as-embedded-part (body-parts message-id body))
+        :else [(entity-part message-id entity)]))))
 
-      (instance? MultipartImpl body)
-      (parse-body message-id bodies body)
-
-      :else
-      (conj bodies
-            {:mime-type (.getMimeType body-part)
-             :charset (.getCharset body-part)
-             :message-id message-id
-             :transfer-encoding (.getContentTransferEncoding body-part)
-             :content (when (core-email/text-content? (.getMimeType body-part)) (parse-body-content (.getBody body-part)))
-             :content-disposition (.getDispositionType body-part)
-             :filename (.getFilename body-part)}))))
-
-(defn parse-date [^MessageImpl message]
-  (let [date (.getDate message)]
-    (if (nil? date)
-      nil
-      (quot (.getTime date) 1000))))
-
-(defn parse-headers [^MessageImpl message]
-  (t/log! :debug "Parsing headers.")
-  (let [in-reply-to-field ^Field (.getField ^Header (.getHeader message) "In-Reply-To")]
-    {:message-id (message-id message)
-     :in-reply-to (if (some? in-reply-to-field) (.getBody in-reply-to-field) nil)
-     :subject (.getSubject message)
-     :date (parse-date message)
-     :mime-type (.getMimeType message)}))
+(defn parse-headers [^Message message]
+  {:message-id (message-id message)
+   :in-reply-to (some-> (.getField ^Header (.getHeader message) "In-Reply-To") (.getBody))
+   :subject (.getSubject message)
+   :date (some-> (.getDate message) (.getTime) (quot 1000))
+   :mime-type (.getMimeType message)})
 
 (defn parse-email [^InputStream is]
   (t/log! :debug "Parsing new email from input stream")
@@ -136,20 +100,21 @@
                           (.setMimeEntityConfig builder mime-config) builder)
         message (.parseMessage message-builder is)
         headers (parse-headers message)
+        id (:message-id headers)
+        participants-of (fn [type addresses] (mapcat #(parse-participants id type %) addresses))
         ;; As for IMAP (see plauna.client/create-participants): :sender is the Sender header, else the
         ;; first From address; :from every From address.
         envelope-sender (or (.getSender message) (first (.getFrom message)))
-        senders (concat (when envelope-sender [(parse-participants (message-id message) :sender envelope-sender)])
-                        (flatten (map (partial parse-participants (message-id message) :from) (.getFrom message))))
-        receivers (flatten (map (partial parse-participants (message-id message) :receiver) (.getTo message)))
-        cc (flatten (map (partial parse-participants (message-id message) :cc) (.getCc message)))
-        bcc (flatten (map (partial parse-participants (message-id message) :bcc) (.getBcc message)))
-        participants (concat senders receivers cc bcc)]
-    (construct-email headers (flatten (parse-body (:message-id headers) [] message)) participants)))
+        participants (concat (when envelope-sender (parse-participants id :sender envelope-sender))
+                             (participants-of :from (.getFrom message))
+                             (participants-of :receiver (.getTo message))
+                             (participants-of :cc (.getCc message))
+                             (participants-of :bcc (.getBcc message)))]
+    (construct-email headers (body-parts id message) participants)))
 
 (defn with-message-id? [parsed-email]
   (let [message-id (get-in parsed-email [:header :message-id])]
-    (if (or (nil? message-id) (empty? message-id))
+    (if (empty? message-id)
       (do (t/log! {:level :error} ["Dropping parsed-email with headers" (into {} (:header parsed-email)) "Reason: message-id is empty"])
           false)
       true)))

@@ -351,15 +351,12 @@
 (defn- realize-body-parts [body-parts]
   (vec (flatten [body-parts])))
 
-;; TODO remove duplication with parser.clj
-(defn uuid [^String name] (str (java.util.UUID/nameUUIDFromBytes (.getBytes name))))
-
 (defmulti create-participant (fn [address _ _] (type address)))
 
 (defmethod create-participant InternetAddress [^InternetAddress address contact-type message-id]
   (let [name (.getPersonal address)
         address (.getAddress address)
-        contact-key (uuid (str name address))]
+        contact-key (core-email/contact-key name address)]
     (new Participant address name contact-key contact-type message-id)))
 
 (defn create-participants

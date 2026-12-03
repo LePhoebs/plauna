@@ -56,6 +56,11 @@
          (catch IllegalArgumentException _ message-id))
     message-id))
 
+(defn contact-key
+  "The key under which a contact (name and address) is stored, the same from IMAP and from mbox files."
+  [name address]
+  (str (java.util.UUID/nameUUIDFromBytes (.getBytes (str name address) java.nio.charset.StandardCharsets/UTF_8))))
+
 (defn construct-body-part [body-part] (map->Body-Part body-part))
 
 (defn construct-participants

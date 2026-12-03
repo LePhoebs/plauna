@@ -163,9 +163,8 @@
                            (concat (map #(str prefix "-address:" %) addresses)
                                    (keep #(when-let [domain (sender-domain %)] (str prefix "-domain:" domain)) addresses)))
         subject (get-in email [:header :subject])]
-    ;; sender: the envelope sender - the Sender header, else From - as Plauna has always stored it.
-    ;; from: the From address, stored since the sender was split in two. E-mails saved before that
-    ;; simply lack the from features; what the model learned from the sender features still applies.
+    ;; sender: the envelope sender (the Sender header, else From); from: every From address. E-mails
+    ;; stored without from participants simply lack the from features.
     {:sender (concat (address-features "sender" (participant-addresses email :sender))
                      (address-features "from" (participant-addresses email :from)))
      :subject (map #(str "subject:" %) (words (some-> subject normalize)))
@@ -194,16 +193,9 @@
    the first whitespace-delimited token as the label, so a name like \"Work Projects\" would be
    trained as \"Work\" and never resolve back to a category. IDs are single tokens by construction."
   [pairs]
-  ;; A StringBuilder instead of repeated str: concatenating growing strings is quadratic in the size of
-  ;; the page (200 e-mails of a few KB each).
-  (let [builder (StringBuilder.)]
-    (doseq [[category tokens] pairs
-            :when (and (some? category) (not (st/blank? tokens)))]
-      (.append builder (str category))
-      (.append builder " ")
-      (.append builder ^String tokens)
-      (.append builder "\n"))
-    (.toString builder)))
+  (apply str (for [[category tokens] pairs
+                   :when (and (some? category) (not (st/blank? tokens)))]
+               (str category " " tokens "\n"))))
 
 (def training-iterations
   "Upper bound of optimisation iterations per model. MaxEnt may stop earlier once it converges;
@@ -306,8 +298,8 @@
 
 (defonce ^:private categorizer-cache
   ;; {absolute-path {:stamp [lastModified length] :categorizer DocumentCategorizerME}}. Deserializing a
-  ;; model costs tens of milliseconds to seconds and used to happen for EVERY categorized e-mail. Models
-  ;; are replaced atomically (files/write-model-file-atomically!), so a changed stamp means a new model.
+  ;; model costs tens of milliseconds to seconds, too much for every e-mail of an import. Models are
+  ;; replaced atomically (files/write-model-file-atomically!), so a changed stamp means a new model.
   ;; DocumentCategorizerME.categorize is stateless and safe to share between threads.
   (atom {}))
 
@@ -367,8 +359,8 @@
 
 ;; ── Reference data cache ─────────────────────────────────────────────────────────
 ;; The activated training languages and the category table change only through the administration
-;; pages, yet categorization asked the database for them once per e-mail - thousands of tiny queries
-;; during an import. They are cached briefly; the administration routes clear the cache on every change.
+;; pages, but categorization needs them for every e-mail. They are cached briefly; the administration
+;; routes clear the cache on every change.
 
 (def reference-cache-millis 5000)
 

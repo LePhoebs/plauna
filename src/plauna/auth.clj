@@ -190,7 +190,7 @@
   (if (and address (str/includes? address ":"))
     (try (let [bytes (.getAddress (java.net.InetAddress/getByName address))]
            (if (= 16 (alength bytes))
-             (str (apply str (map #(format "%02x" (bit-and 0xff (long %))) (take 8 bytes))) "::/64")
+             (str (.formatHex (HexFormat/of) bytes 0 8) "::/64")
              address))
          (catch Exception _ address))
     address))
@@ -223,7 +223,7 @@
    the session key, so it cannot be made up."
   []
   (let [bytes (byte-array 16)]
-    (.nextBytes (java.security.SecureRandom.) bytes)
+    (.nextBytes rng bytes)
     (let [nonce (.formatHex (HexFormat/of) bytes)]
       (str nonce "." (device-mac nonce)))))
 
@@ -309,12 +309,11 @@
       normalized)))
 
 (defn mtls-config-from-env
-  "Build the mTLS proxy configuration from an environment map/function. Returns nil when no
+  "Build the mTLS proxy configuration from a map of the PLAUNA_MTLS_* settings. Returns nil when no
    certificate allowlist is configured and throws for incomplete or malformed opt-in settings."
   [env]
-  (let [lookup       #(if (map? env) (get env %) (env %))
-        raw-certs    (lookup "PLAUNA_MTLS_TRUSTED_CERT_SHA256")
-        proxy-secret (lookup "PLAUNA_MTLS_PROXY_SECRET")]
+  (let [raw-certs    (get env "PLAUNA_MTLS_TRUSTED_CERT_SHA256")
+        proxy-secret (get env "PLAUNA_MTLS_PROXY_SECRET")]
     (when-not (str/blank? raw-certs)
       (when (< (count (or proxy-secret "")) 32)
         (throw (ex-info "PLAUNA_MTLS_PROXY_SECRET must contain at least 32 characters when mTLS authentication is enabled."
