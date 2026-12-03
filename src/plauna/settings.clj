@@ -3,8 +3,8 @@
             [clojure.java.io :as io]
             [plauna.files :as files]
             [taoensso.telemere :as t])
-  (:import [java.nio.file AtomicMoveNotSupportedException Files LinkOption StandardCopyOption]
-           [java.nio.file.attribute FileAttribute PosixFilePermissions]
+  (:import [java.io OutputStream]
+           [java.nio.charset StandardCharsets]
            [java.time ZoneId]))
 
 (def ^:private settings-lock (Object.))
@@ -42,40 +42,20 @@
 
 (defn save-settings!
   "Write settings.json atomically. It holds the session-cookie key and the mTLS proxy secret, so it is
-   readable by its owner only: the temporary file is created that way (a POSIX temp file is), and the
-   move carries that over to settings.json."
+   readable by its owner only (see files/write-atomically!)."
   [m]
   (locking settings-lock
-    (let [path (settings-path)
-          target (.toAbsolutePath (.toPath (io/file path)))]
-      (io/make-parents path)
-      (let [source (Files/createTempFile (.getParent target) ".settings-" ".tmp" (make-array FileAttribute 0))]
-        (try
-          (spit (.toFile source) (json/generate-string m {:pretty true}))
-          (try
-            (Files/move source target
-                        (into-array StandardCopyOption
-                                    [StandardCopyOption/REPLACE_EXISTING
-                                     StandardCopyOption/ATOMIC_MOVE]))
-            (catch AtomicMoveNotSupportedException _
-              (Files/move source target
-                          (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING]))))
-          (finally (Files/deleteIfExists source)))))))
-
-(defn restrict-permissions!
-  "Make an existing settings.json readable by its owner only (written by an older version with the
-   default permissions). Best effort: nothing on a file system without POSIX permissions, and only a
-   warning when the file belongs to another user or is read-only - Plauna must start anyway."
-  []
-  (let [file (.toPath (io/file (settings-path)))]
-    (when (Files/exists file (make-array LinkOption 0))
-      (try (Files/setPosixFilePermissions file (PosixFilePermissions/fromString "rw-------"))
-           (catch UnsupportedOperationException _ nil)
-           (catch Exception e
-             (t/log! :warn ["Could not make" (str file) "readable by its owner only:" (.getMessage e)]))))))
+    (files/write-atomically! (settings-path)
+                             #(.write ^OutputStream % (.getBytes ^String (json/generate-string m {:pretty true})
+                                                                 StandardCharsets/UTF_8)))))
 
 (defn fetch-setting [k]
   (get (load-settings) (keyword (name k))))
+
+(defn default
+  "The default of a setting, nil for one without."
+  [k]
+  (get defaults (keyword (name k))))
 
 (defn- coerce [k v]
   (let [d (get defaults (keyword (name k)))]
@@ -85,25 +65,24 @@
       ;; Strip leading ":" from keywords serialised by Selmer (e.g. ":info" → "info").
       :else (let [s (str v)] (cond-> s (.startsWith s ":") (.substring 1))))))
 
-(defn update-setting! [k v]
-  ;; Loading and saving must be one critical section: the training scheduler can update its last-run
-  ;; timestamp while an administrator saves preferences, and neither update may overwrite the other.
-  (locking settings-lock
-    (save-settings! (assoc (load-settings) (keyword (name k)) (coerce k v)))))
-
-(defn update-settings!
-  "Atomically merge several already-validated values into settings.json. Used for security settings
-   that must not be observed or persisted in a partially updated state."
-  [updates]
-  (locking settings-lock
-    (save-settings! (merge (load-settings) updates))))
-
 (defn swap-settings!
   "Atomically replace settings.json with (f settings): read, change and write under one lock, so two
-   changes at the same time cannot both start from the same old value."
+   changes at the same time (the training scheduler recording its run while an administrator saves the
+   preferences, say) cannot both start from the same old value."
   [f]
   (locking settings-lock
     (save-settings! (f (load-settings)))))
+
+(defn update-setting!
+  "Store one value, converted to the type of its default."
+  [k v]
+  (swap-settings! #(assoc % (keyword (name k)) (coerce k v))))
+
+(defn update-settings!
+  "Merge several already-validated values into settings.json at once, so a security setting is never
+   stored half updated."
+  [updates]
+  (swap-settings! #(merge % updates)))
 
 (defn- random-session-key
   "A 16-character (16-byte) random string, suitable as an AES-128 key for the session cookie store."
@@ -122,15 +101,3 @@
           (let [k (random-session-key)]
             (save-settings! (assoc m :session-key k))
             k)))))
-
-(defn migrate-from-db-values!
-  "One-shot migration from DB preference strings to settings.json.
-   Coerces all raw values in memory first, then writes atomically in one shot.
-   Does nothing if settings.json already exists. Returns true when migration ran."
-  [raw-map]
-  (locking settings-lock
-    (when-not (.exists (io/file (settings-path)))
-      (let [coerced (into {} (for [[k v] raw-map :when (some? v)]
-                               [(keyword (name k)) (coerce k v)]))]
-        (save-settings! (merge defaults coerced))
-        true))))

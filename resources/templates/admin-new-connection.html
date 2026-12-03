@@ -12,26 +12,26 @@
       <input name="redirect-url" type="hidden" value="/admin/connections">
       <label class="flex flex-col gap-1" for="auth-select"><span class="text-xs text-base-content/70">{% t account.auth %}</span>
         <select id="auth-select" class="select select-sm w-full" name="auth-type">
-          <option value="basic" {% if auth-type = "basic" %}selected{% endif %}>{% t account.auth-basic %}</option>
-          <option value="oauth2" {% if auth-type = "oauth2" %}selected{% endif %}>OAuth 2</option>
+          <option value="basic">{% t account.auth-basic %}</option>
+          <option value="oauth2">OAuth 2</option>
         </select></label>
       <label class="flex flex-col gap-1 oauth-related" for="auth-provider"><span class="text-xs text-base-content/70">{% t account.provider %}</span>
         <select id="auth-provider" class="select select-sm w-full" name="auth-provider">
-          <option value="" disabled {% if auth-provider = null %}selected{% endif %}>{% t account.choose %}</option>
+          <option value="" disabled selected>{% t account.choose %}</option>
           {% for provider in auth-providers %}
-          <option value="{{provider.id}}" {% if auth-provider = provider.id %}selected{% endif %}>{{provider.name}}</option>
+          <option value="{{provider.id}}">{{provider.name}}</option>
           {% endfor %}
         </select></label>
       <div class="grid gap-3 sm:grid-cols-2">
         <label class="flex flex-col gap-1" for="host"><span class="text-xs text-base-content/70">{% t account.host %}</span>
-          <input id="host" class="input input-sm w-full" name="host" value="{{host}}" placeholder="imap.example.com"></label>
+          <input id="host" class="input input-sm w-full" name="host" placeholder="imap.example.com"></label>
         <label class="flex flex-col gap-1" for="user"><span class="text-xs text-base-content/70">{% t account.user %}</span>
-          <input id="user" class="input input-sm w-full" name="user" value="{{user}}"></label>
+          <input id="user" class="input input-sm w-full" name="user"></label>
       </div>
       <label class="flex flex-col gap-1" for="secret"><span class="text-xs text-base-content/70">{% t account.secret %}</span>
         <input id="secret" class="input input-sm w-full" name="secret" type="password" value="" autocomplete="new-password"></label>
       <label class="flex flex-col gap-1" for="folder"><span class="text-xs text-base-content/70">{% t account.folder %}</span>
-        <input id="folder" class="input input-sm w-full" name="folder" value="{{folder}}" placeholder="INBOX"></label>
+        <input id="folder" class="input input-sm w-full" name="folder" placeholder="INBOX"></label>
       <div class="grid gap-3 sm:grid-cols-2">
         <label class="flex flex-col gap-1" for="security"><span class="text-xs text-base-content/70">{% t account.security %}</span>
           <select id="security" class="select select-sm w-full" name="security">
@@ -40,13 +40,13 @@
             <option value="plain">PLAIN</option>
           </select></label>
         <label class="flex flex-col gap-1" for="port"><span class="text-xs text-base-content/70">{% t account.port %}</span>
-          <input id="port" class="input input-sm w-full" name="port" value="{{port}}" placeholder="{% t account.port-default %}"></label>
+          <input id="port" class="input input-sm w-full" name="port" placeholder="{% t account.port-default %}"></label>
       </div>
       <label class="flex items-center gap-2" for="check-ssl-certs">
         <input id="check-ssl-certs" class="checkbox checkbox-sm" name="check-ssl-certs" type="checkbox" value="true" checked>
         <span>{% t account.check-certs %}</span></label>
       <label class="flex items-center gap-2" for="debug">
-        <input id="debug" class="checkbox checkbox-sm" name="debug" type="checkbox" value="true" {% if debug %} checked="true"{% endif %}>
+        <input id="debug" class="checkbox checkbox-sm" name="debug" type="checkbox" value="true">
         <span>{% t account.debug %}</span></label>
       <div><button form="create" class="btn btn-primary btn-sm" type="submit">{% t accounts.create %}</button></div>
     </form>

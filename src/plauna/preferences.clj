@@ -1,73 +1,58 @@
 (ns plauna.preferences
   (:require
    [clojure.core.cache.wrapped :as w]
+   [clojure.string :as str]
    [plauna.settings :as settings]))
 
-(def cache (w/ttl-cache-factory {} :ttl 6000))
+(def cache
+  "The settings read in the last few seconds: a page reads several of them, and some are read on every
+   request."
+  (w/ttl-cache-factory {} :ttl 6000))
 
-(def fetch-fn (atom settings/fetch-setting))
+(defn- setting
+  "A setting from settings.json, its default (see settings/default) when it has none."
+  [k]
+  (w/lookup-or-miss cache k #(let [v (settings/fetch-setting %)] (if (nil? v) (settings/default %) v))))
 
-(def converters {clojure.lang.Keyword (fn [^String s] (keyword (cond-> s (.startsWith s ":") (.substring 1))))
-                 java.lang.Double (fn [v] (if (instance? Number v) (double v) (Double/parseDouble (str v))))
-                 java.lang.Long   (fn [v] (if (instance? Number v) (long v)   (Long/parseLong (str v))))})
-
-(defmacro preference-with-default [property pred default]
-  `(let [value# (~pred (@fetch-fn ~property) ~default)
-         default-type# (class ~default)
-         type# (class value#)]
-     (if (= default-type# type#)
-       value#
-       ((get converters default-type#) value#))))
+;; settings.json stores what the preferences form sent; a hand-edited file may hold numbers as strings.
+(defn- as-double [v] (if (number? v) (double v) (Double/parseDouble (str v))))
+(defn- as-long [v] (if (number? v) (long v) (Long/parseLong (str v))))
 
 (defn update-preference [key value]
   (settings/update-setting! key value)
   (w/evict cache key))
 
-(defn log-level [] (w/lookup-or-miss cache
-                                     :log-level
-                                     (fn [key] (preference-with-default key or :info))))
+(defn log-level
+  "The log level as a keyword; a stored \":debug\" (as Selmer serializes a keyword) counts as :debug."
+  []
+  (keyword (str/replace-first (str (setting :log-level)) #"^:" "")))
 
-(defn language-detection-threshold [] (w/lookup-or-miss cache
-                                                        :language-detection-threshold
-                                                        (fn [key] (preference-with-default key or 0.80))))
+(defn language-detection-threshold [] (as-double (setting :language-detection-threshold)))
 
-(defn categorization-threshold [] (w/lookup-or-miss cache
-                                                    :categorization-threshold
-                                                    (fn [key] (preference-with-default key or 0.65))))
+(defn categorization-threshold [] (as-double (setting :categorization-threshold)))
 
 (defn canonical-categorization-model
   "Normalise both Plauna's stable setting names and the OpenNLP constants stored by older versions."
   [value]
-  (case (some-> value str clojure.string/lower-case)
+  (case (some-> value str str/lower-case)
     ("maxent" "max-ent") "maxent"
     ("maxent-qn" "maxent_qn" "maxentqn" "max-ent-qn" "lbfgs" "l-bfgs") "maxent-qn"
     ("naivebayes" "naive-bayes" "naive_bayes") "naive-bayes"
     "naive-bayes"))
 
-(defn categorization-model []
-  (w/lookup-or-miss cache
-                    :categorization-algorithm
-                    (fn [key] (canonical-categorization-model (@fetch-fn key)))))
+(defn categorization-model [] (canonical-categorization-model (setting :categorization-algorithm)))
 
-(defn client-health-check-interval [] (w/lookup-or-miss cache
-                                                        :client-health-check-interval
-                                                        (fn [key] (preference-with-default key or 60))))
+(defn client-health-check-interval [] (as-long (setting :client-health-check-interval)))
 
 (defn category-folder-scan-interval
   "Seconds between two scans of the category folders for e-mails moved there in a mail client; 0 turns
    the scan off."
-  [] (w/lookup-or-miss cache
-                       :category-folder-scan-interval
-                       (fn [key] (preference-with-default key or 300))))
+  []
+  (as-long (setting :category-folder-scan-interval)))
 
-(defn automatic-training-time [] (w/lookup-or-miss cache
-                                                   :automatic-training-time
-                                                   (fn [key] (preference-with-default key or "02:00"))))
+(defn automatic-training-time [] (str (setting :automatic-training-time)))
 
-(defn time-zone [] (w/lookup-or-miss cache
-                                    :time-zone
-                                    (fn [key] (preference-with-default key or
-                                                                       (.getId (java.time.ZoneId/systemDefault))))))
+(defn time-zone [] (str (setting :time-zone)))
 
 (defn zone-id []
   (try
@@ -79,12 +64,8 @@
    so a bump ends every session established with the old credentials. Anything that is not a whole
    number counts as generation 0."
   []
-  (w/lookup-or-miss cache
-                    :session-generation
-                    (fn [key]
-                      (let [value (@fetch-fn key)]
-                        (cond (number? value) (long value)
-                              :else (try (Long/parseLong (str value)) (catch Exception _ 0)))))))
+  (let [value (setting :session-generation)]
+    (if (number? value) (long value) (or (parse-long (str value)) 0))))
 
 (defn- revoked-session-map
   "The sessions a logout ended before their time, as {session-id expiry-millis}."
@@ -98,8 +79,7 @@
    browser only, so a copied cookie would otherwise stay valid after the logout until it expires."
   [session-id]
   (and (some? session-id)
-       (contains? (w/lookup-or-miss cache :revoked-sessions (fn [key] (revoked-session-map (@fetch-fn key))))
-                  (str session-id))))
+       (contains? (revoked-session-map (setting :revoked-sessions)) (str session-id))))
 
 (defn revoke-session!
   "Remember that the session ended (until expiry-millis, after which it would be refused anyway) and
@@ -135,11 +115,12 @@
    {:at Instant-or-nil :emails n-or-nil :model type-or-nil :trained-at string-or-nil :complete? bool}.
    Scores stored before these fields existed count as complete."
   []
-  {:at (some-> (settings/fetch-setting :model-scores-at) str java.time.Instant/parse)
-   :emails (settings/fetch-setting :model-scores-emails)
-   :model (some-> (settings/fetch-setting :model-scores-model) str)
-   :trained-at (some-> (settings/fetch-setting :model-scores-trained-at) str)
-   :complete? (not (false? (settings/fetch-setting :model-scores-complete)))})
+  (let [s (settings/load-settings)]
+    {:at (some-> (:model-scores-at s) str java.time.Instant/parse)
+     :emails (:model-scores-emails s)
+     :model (some-> (:model-scores-model s) str)
+     :trained-at (some-> (:model-scores-trained-at s) str)
+     :complete? (not (false? (:model-scores-complete s)))}))
 
 (defn record-model-scores-started!
   "A scoring run starts replacing the stored scores: until it finishes they are incomplete."
@@ -162,6 +143,5 @@
 (defn ui-language
   "The interface language setting: \"auto\" (follow the browser), \"de\" or \"en\"."
   []
-  (w/lookup-or-miss cache :ui-language
-                    (fn [key] (let [value (some-> (@fetch-fn key) str)]
-                                (if (contains? ui-languages value) value "auto")))))
+  (let [value (some-> (setting :ui-language) str)]
+    (if (contains? ui-languages value) value "auto")))

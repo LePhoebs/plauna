@@ -9,6 +9,7 @@
    [plauna.application :as app]
    [plauna.core.email :as core-email]
    [plauna.core.flags :as flags]
+   [plauna.util.async :as async-utils]
    [clojure.core.async :as async])
   (:import
    (plauna.core.email Header Body-Part Participant Email)
@@ -22,7 +23,7 @@
    (java.time LocalDate ZoneId)
    (java.util Date Properties UUID)
    (org.eclipse.angus.mail.imap IdleManager IMAPStore)
-   (java.util.concurrent Executors ExecutorService TimeUnit ScheduledExecutorService ScheduledFuture ThreadFactory)))
+   (java.util.concurrent Executors ExecutorService TimeUnit ScheduledExecutorService ScheduledFuture)))
 
 (set! *warn-on-reflection* true)
 
@@ -77,41 +78,20 @@
     (.setProperty "mail.imap.partialfetch" "false")
     (.setProperty "mail.imap.fetchsize" "1048576")))
 
-(defn oauth-properties [connection-config]
-  (fn [^Properties properties]
-    (if (oauth2? connection-config)
-      (doto properties (.setProperty "mail.imap.auth.mechanisms" "XOAUTH2"))
-      properties)))
-
-(defn security-properties [connection-config]
-  (let [security-key (security connection-config)]
-    (fn [^Properties properties]
-      (cond (= security-key "ssl") (doto properties (.setProperty "mail.imap.ssl.enable" "true"))
-            ;; starttls.required: without it the library silently continues in plaintext (sending the
-            ;; password) when the server does not offer STARTTLS.
-            (= security-key "starttls") (doto properties
-                                          (.setProperty "mail.imap.starttls.enable" "true")
-                                          (.setProperty "mail.imap.starttls.required" "true"))
-            (= security-key "plain") properties
-            :else (doto properties (.setProperty "mail.imap.ssl.enable" "true"))))))
-
-(defn certification-check-properties [connection-config]
-  (if (not (check-ssl-certs? connection-config))
-    (fn [^Properties properties] (doto properties (.setProperty "mail.imap.ssl.trust" "*")))
-    (fn [^Properties properties] properties)))
-
-(defn set-debug-mode [connection-config]
-  (let [debug? (get connection-config :debug false)]
-    (fn [^Session session]
-      (if debug? (doto session (.setDebug true)) session))))
-
-(defn config->session [connection-config]
-  (-> (default-imap-properties connection-config)
-      ((security-properties connection-config))
-      ((oauth-properties connection-config))
-      ((certification-check-properties connection-config))
-      Session/getInstance
-      ((set-debug-mode connection-config))))
+(defn config->session ^Session [connection-config]
+  (let [properties (default-imap-properties connection-config)]
+    (case (security connection-config)
+      "ssl" (.setProperty properties "mail.imap.ssl.enable" "true")
+      ;; starttls.required: without it the library silently continues in plaintext (sending the
+      ;; password) when the server does not offer STARTTLS.
+      "starttls" (doto properties
+                   (.setProperty "mail.imap.starttls.enable" "true")
+                   (.setProperty "mail.imap.starttls.required" "true"))
+      "plain" nil)
+    (when (oauth2? connection-config) (.setProperty properties "mail.imap.auth.mechanisms" "XOAUTH2"))
+    (when-not (check-ssl-certs? connection-config) (.setProperty properties "mail.imap.ssl.trust" "*"))
+    (doto (Session/getInstance properties)
+      (.setDebug (boolean (get connection-config :debug false))))))
 
 (defn connection-config->store [connection-config]
   ;; Always use the "imap" store. SSL is enabled via mail.imap.ssl.enable (see security-properties), not
@@ -131,7 +111,22 @@
   ([connection-config]
    (login connection-config (connection-config->store connection-config))))
 
-(defn folder-separator [^Store store] (.getSeparator (.getDefaultFolder store)))
+(defn- dedicated-login
+  "A new, logged-in Store of the connection, apart from the IDLE monitor's; the caller closes it."
+  ^Store [connection-config]
+  (when (oauth2? connection-config) (refresh-access-token connection-config))
+  (login connection-config))
+
+(def ^:private separators
+  ;; Store -> its folder hierarchy separator. It never changes for a server, and asking costs a LIST
+  ;; round trip - for every e-mail a folder parse files away.
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn folder-separator [^Store store]
+  (or (.get ^java.util.Map separators store)
+      (let [separator (.getSeparator (.getDefaultFolder store))]
+        (.put ^java.util.Map separators store separator)
+        separator)))
 
 (defn- subscribe-quietly!
   "Subscribe a folder Plauna created, so mail programs that list only subscribed folders (Thunderbird,
@@ -140,13 +135,6 @@
   (try (.setSubscribed folder true)
        (catch Exception e
          (t/log! {:level :debug :error e} ["Could not subscribe the folder" (.getFullName folder)]))))
-
-(defn create-folder [^Store store ^String folder-name result-map]
-  (let [folder ^IMAPFolder (.getFolder store folder-name)]
-    (if (not (.exists folder))
-      (do (when (.create folder Folder/HOLDS_MESSAGES) (subscribe-quietly! folder))
-          (conj result-map {folder-name :created}))
-      (conj result-map {folder-name :already-exists}))))
 
 (defn default-category-folder-name
   "The default folder for a category, ignoring any custom destination: 'Categories/<Name>'."
@@ -162,13 +150,16 @@
       destination-folder)))
 
 (defn create-folders
-  ([store folder-names]
-   (create-folders store folder-names {}))
-  ([store folder-names result-map]
-   (if (empty? folder-names)
-     result-map
-     (let [result (create-folder store (structured-folder-name store (first folder-names)) result-map)]
-       (recur store (rest folder-names) result)))))
+  "Create the folders of the categories that are missing on the server: {folder-name :created or
+   :already-exists}."
+  [^Store store category-names]
+  (into {} (for [category-name category-names
+                 :let [folder-name (structured-folder-name store category-name)
+                       folder ^IMAPFolder (.getFolder store ^String folder-name)]]
+             [folder-name (if (.exists folder)
+                            :already-exists
+                            (do (when (.create folder Folder/HOLDS_MESSAGES) (subscribe-quietly! folder))
+                                :created))])))
 
 (defn swap-new-period-check [identifier future]
   ;; Cancel any health check already scheduled for this connection before replacing it; otherwise a
@@ -323,8 +314,14 @@
   (with-open [in (content-stream part)]
     (core-email/decode-text (.readAllBytes in) (charset (.getContentType part)))))
 
-(defmethod create-body-part String [content ^IMAPMessage message message-id]
-  (new Body-Part message-id (charset (.getContentType message)) (mime-type (.getContentType message)) (transfer-encoding message) content (.getFileName message) (.getDisposition message)))
+(defn- single-part
+  "The body part of a message that is not multipart, with content (nil for one never downloaded)."
+  [^IMAPMessage message message-id content]
+  (new Body-Part message-id (charset (.getContentType message)) (mime-type (.getContentType message)) (transfer-encoding message)
+       content (.getFileName message) (disposition (.getDisposition message))))
+
+(defmethod create-body-part String [content message message-id]
+  (single-part message message-id content))
 
 (defmethod create-body-part BodyPart [^BodyPart bodypart ^IMAPMessage message message-id]
   (let [content-type (.getContentType bodypart)]
@@ -336,13 +333,12 @@
       ;; Attachments are intentionally not stored, mirroring the mbox parser.
       (let [content (when (text? content-type) (text-of bodypart))]
         (new Body-Part message-id (charset content-type) (mime-type content-type) (transfer-encoding bodypart)
-             (when (string? content) content)
-             (.getFileName bodypart) (disposition (.getDisposition bodypart)))))))
+             content (.getFileName bodypart) (disposition (.getDisposition bodypart)))))))
 
-(defmethod create-body-part :default [_ ^IMAPMessage message message-id]
+(defmethod create-body-part :default [_ message message-id]
   ;; A non-multipart message whose body is neither a String nor a recognised part (e.g. a bare
   ;; attachment): keep its metadata but do not store the (binary) content.
-  (new Body-Part message-id (charset (.getContentType message)) (mime-type (.getContentType message)) (transfer-encoding message) nil (.getFileName message) (.getDisposition message)))
+  (single-part message message-id nil))
 
 (defmethod create-body-part Multipart [^Multipart multipart ^IMAPMessage message message-id]
   (mapv (fn [i] (create-body-part (.getBodyPart multipart i) message message-id))
@@ -351,31 +347,33 @@
 (defn- realize-body-parts [body-parts]
   (vec (flatten [body-parts])))
 
-;; TODO remove duplication with parser.clj
-(defn uuid [^String name] (str (java.util.UUID/nameUUIDFromBytes (.getBytes name))))
-
 (defmulti create-participant (fn [address _ _] (type address)))
 
 (defmethod create-participant InternetAddress [^InternetAddress address contact-type message-id]
   (let [name (.getPersonal address)
         address (.getAddress address)
-        contact-key (uuid (str name address))]
+        contact-key (core-email/contact-key name address)]
     (new Participant address name contact-key contact-type message-id)))
 
+(defn- participants-of
+  "The participants of a message from its addresses, tagged with message-id (the header's id, synthetic
+   or not). Two sender entries: :sender is the envelope sender (the Sender header, else From), :from
+   every From address (what mail clients show), an extra feature for the model. plauna.parser stores
+   both the same way for an mbox import."
+  [message-id sender from to cc bcc]
+  (vec (concat (when sender [(create-participant sender :sender message-id)])
+               (map #(create-participant % :from message-id) from)
+               (map #(create-participant % :receiver message-id) to)
+               (map #(create-participant % :cc message-id) cc)
+               (map #(create-participant % :bcc message-id) bcc))))
+
 (defn create-participants
-  "The participants of a message, tagged with message-id (the header's id, synthetic or not)."
+  "The participants of a message from its ENVELOPE; the server fills Sender with From when there is none."
   [^IMAPMessage message message-id]
-  ;; Two sender entries: :sender is the envelope sender - the Sender header, which the server fills with
-  ;; From when there is none - as Plauna has always stored it, so stored e-mails and new ones share those
-  ;; features. :from is the From address (what mail clients show), an extra feature for the model.
-  ;; plauna.parser stores both the same way for an mbox import.
-  (let [sender (.getSender message)
-        sender-participant [(when sender (create-participant sender :sender message-id))
-                            (mapv (fn [address] (create-participant address :from message-id)) (.getFrom message))]
-        recipient-participants (mapv (fn [address] (create-participant address :receiver message-id)) (.getRecipients message Message$RecipientType/TO))
-        cc-participants (mapv (fn [address] (create-participant address :cc message-id)) (.getRecipients message Message$RecipientType/CC))
-        bcc-participants (mapv (fn [address] (create-participant address :bcc message-id)) (.getRecipients message Message$RecipientType/BCC))]
-    (filterv some? (flatten [sender-participant recipient-participants cc-participants bcc-participants]))))
+  (participants-of message-id (.getSender message) (.getFrom message)
+                   (.getRecipients message Message$RecipientType/TO)
+                   (.getRecipients message Message$RecipientType/CC)
+                   (.getRecipients message Message$RecipientType/BCC)))
 
 ;; Raw-header fallback. IMAPMessage answers getMessageID/getSubject/getSentDate/getSender/getRecipients
 ;; from the server's ENVELOPE. For a message with malformed address headers some servers return an
@@ -429,16 +427,12 @@
                 (mime-type (.getContentType message))
                 date)))
 
-(defn participants-from-raw-headers [^MimeMessage message message-id]
-  ;; Like create-participants: :sender is Sender, else From; :from the From addresses.
-  (let [from-addresses (header-addresses message "From")
-        sender (or (first (header-addresses message "Sender")) (first from-addresses))
-        sender-participant [(when sender (create-participant sender :sender message-id))
-                            (mapv #(create-participant % :from message-id) from-addresses)]
-        recipients (mapv #(create-participant % :receiver message-id) (header-addresses message "To"))
-        cc (mapv #(create-participant % :cc message-id) (header-addresses message "Cc"))
-        bcc (mapv #(create-participant % :bcc message-id) (header-addresses message "Bcc"))]
-    (filterv some? (flatten [sender-participant recipients cc bcc]))))
+(defn participants-from-raw-headers
+  "Like create-participants, from the raw header block."
+  [^MimeMessage message message-id]
+  (let [from (header-addresses message "From")]
+    (participants-of message-id (or (first (header-addresses message "Sender")) (first from)) from
+                     (header-addresses message "To") (header-addresses message "Cc") (header-addresses message "Bcc"))))
 
 (defn- envelope-or-raw-headers
   "The [header participants] of a message: from the IMAP ENVELOPE when the server delivers a usable
@@ -502,6 +496,16 @@
             (do (.stop fresh)
                 (get after id))))))))
 
+(defn- message-identity
+  "UID, UIDVALIDITY, Message-ID and subject of a message, each nil when it cannot be read."
+  [^IMAPFolder folder ^IMAPMessage message]
+  (let [attempt (fn [f] (try (f) (catch Exception _ nil)))]
+    {:uid (attempt #(.getUID folder message))
+     :uid-validity (attempt #(.getUIDValidity folder))
+     :message-id (attempt #(message-id-of message))
+     :subject (attempt #(try (.getSubject message)
+                             (catch MessagingException _ (decode-header-text (raw-header message "Subject")))))}))
+
 (defn start-idling-for-id [id]
   (when-let [^ConnectionData connection-data (ensure-idle-manager! (connection-data-from-id id))]
     (t/log! :debug ["Starting to idle for id:" id])
@@ -512,17 +516,12 @@
    failures and can be retried by UID. Best effort: identification must never fail the caller."
   [context connection-id ^IMAPFolder folder folder-name ^IMAPMessage message ^Exception error]
   (try
-    (let [attempt (fn [f] (try (f) (catch Exception _ nil)))]
-      (int/record-parse-failure (:db context)
-                                {:connection-id connection-id
-                                 :folder folder-name
-                                 :uid (attempt #(.getUID folder message))
-                                 :uid-validity (attempt #(.getUIDValidity folder))
-                                 :message-number (attempt #(.getMessageNumber message))
-                                 :message-id (attempt #(message-id-of message))
-                                 :subject (attempt #(try (.getSubject message)
-                                                         (catch MessagingException _ (decode-header-text (raw-header message "Subject")))))
-                                 :error (str (.getMessage error))}))
+    (int/record-parse-failure (:db context)
+                              (assoc (message-identity folder message)
+                                     :connection-id connection-id
+                                     :folder folder-name
+                                     :message-number (.getMessageNumber message)
+                                     :error (str (.getMessage error))))
     (catch Throwable inner
       (t/log! {:level :warn :error inner} ["Could not record the failure of a new message in" folder-name]))))
 
@@ -554,9 +553,7 @@
           ;; Re-arm IDLE exactly once, whatever happened above. Otherwise new mail would only be noticed
           ;; again at the next health check.
           (try
-            (when-let [conn-data ^ConnectionData (connection-data-from-id connection-id)]
-              (t/log! :debug ["Idling on the folder" folder-name "while waiting for new messages."])
-              (.watch ^IdleManager (.idle-manager conn-data) (.folder conn-data)))
+            (start-idling-for-id connection-id)
             (catch Exception e
               (t/log! {:level :error :error e} ["Could not resume IDLE on" folder-name "- the next health check will retry."]))))))))
 
@@ -712,6 +709,22 @@
          (catch Exception e
            (t/log! {:level :warn :error e} ["Could not flag" message-id "in" (.getFullName folder)])))))
 
+(defn- set-message-as-peek [^IMAPMessage message] (.setPeek message true))
+
+(defn- set-messages-as-peek [messages] (doseq [message messages] (set-message-as-peek message)))
+
+(defn- move-found-messages!
+  "Move already located messages between two open folders of the same Store: with the MOVE command
+   when the server has it, otherwise by copy + delete (the library itself has no fallback and fails
+   with a BAD response on servers without MOVE). Returns true when every message ended up in target."
+  [^IMAPFolder source-folder ^IMAPFolder target-folder found-messages]
+  (set-messages-as-peek found-messages)
+  (if (move-supported? (.getStore source-folder))
+    (do (.moveMessages source-folder (into-array Message found-messages) target-folder)
+        true)
+    (do (t/log! :debug "Server does not support the IMAP MOVE command. Using copy and delete as fallback.")
+        (every? true? (mapv #(copy-message % source-folder target-folder) found-messages)))))
+
 (defn- move-message-to-folder
   "The move part of move-message: returns the folder name, or nil when the message stayed in place
    because the move failed. Never throws."
@@ -727,18 +740,9 @@
         (do (t/log! :warn ["The target folder" structured-folder "does not exist and could not be created. Leaving the message in place."])
             nil)
 
-        (move-supported? store)
-        (do (t/log! :debug ["Moving message from" source-folder "to" target-folder])
-            (.setPeek ^IMAPMessage message true)
-            (.moveMessages ^IMAPFolder source-folder (into-array Message [message]) target-folder)
-            structured-folder)
-
-        :else
-        (do (t/log! :debug "Server does not support the IMAP MOVE command. Using copy and delete as fallback.")
-            ;; Only report the new folder if the copy+delete actually succeeded, so a failed
-            ;; fallback is never recorded as a completed move.
-            (when (copy-message message source-folder target-folder)
-              structured-folder))))
+        ;; Only a completed move (or copy + delete) reports the new folder.
+        (move-found-messages! source-folder target-folder [message])
+        structured-folder))
     (catch Exception e
       (t/log! {:level :warn :error e} ["Moving a message from" (.getFullName source-folder) "to" structured-folder "failed. The message stays where it is."])
       nil)))
@@ -813,22 +817,6 @@
   []
   (reset! disconnected-cache nil))
 
-(defn- set-message-as-peek [^IMAPMessage message] (.setPeek message true))
-
-(defn- set-messages-as-peek [messages] (doseq [message messages] (set-message-as-peek message)))
-
-(defn- move-found-messages!
-  "Move already located messages between two open folders of the same Store: with the MOVE command
-   when the server has it, otherwise by copy + delete (the library itself has no fallback and fails
-   with a BAD response on servers without MOVE). Returns true when every message ended up in target."
-  [^IMAPFolder source-folder ^IMAPFolder target-folder found-messages]
-  (set-messages-as-peek found-messages)
-  (if (move-supported? (.getStore source-folder))
-    (do (.moveMessages source-folder (into-array Message found-messages) target-folder)
-        true)
-    (do (t/log! :debug "Server does not support the IMAP MOVE command. Using copy and delete as fallback.")
-        (every? true? (mapv #(copy-message % source-folder target-folder) found-messages)))))
-
 (defn- move-message-between-open-folders!
   "Search message-id in source-folder and move it to target-folder; both folders are already open on
    the same Store. Records the new location. flag (see plauna.core.flags/flag-change) is applied only after a successful
@@ -862,8 +850,7 @@
    folder is closed afterwards WITHOUT expunging, and so is the Store; the IDLE monitor's Store is
    never touched."
   [connection-config f]
-  (when (oauth2? connection-config) (refresh-access-token connection-config))
-  (with-open [^Store store (login connection-config)]
+  (with-open [^Store store (dedicated-login connection-config)]
     (let [open-folders (atom {})
           ;; Folder names, least recently used first.
           recency (atom [])
@@ -1413,10 +1400,7 @@
   ;; Shared by every connection's IdleManager, which only uses it to run its selector loop. One pool
   ;; instead of one per connect avoids leaking a thread pool on every (re)connect; daemon threads never
   ;; keep the JVM alive after the shutdown hook.
-  (Executors/newCachedThreadPool
-   (reify ThreadFactory
-     (newThread [_ runnable]
-       (doto (Thread. ^Runnable runnable "plauna-imap-idle") (.setDaemon true))))))
+  (Executors/newCachedThreadPool (async-utils/daemon-thread-factory "plauna-imap-idle")))
 
 (defn- new-idle-manager ^IdleManager [connection-config]
   (IdleManager. (config->session connection-config) idle-executor))
@@ -1593,8 +1577,7 @@
   [^ConnectionData connection-data {:keys [db] :as context}]
   (let [config (:config connection-data)
         id (:id config)]
-    (when (oauth2? config) (refresh-access-token config))
-    (with-open [^Store store (login config)]
+    (with-open [^Store store (dedicated-login config)]
       (let [separator (folder-separator store)
             all-folders (category-folders separator (int/fetch-categories db) (:folder config))
             ;; A category may file its e-mails into the trash, but the clean-up moves every expired
@@ -1664,6 +1647,7 @@
       (let [scheduled (.scheduleWithFixedDelay ^ScheduledExecutorService executor-service
                                                ^Runnable (fn [] (run-category-folder-scan! id context))
                                                (long category-folder-scan-initial-delay-seconds) (long interval) TimeUnit/SECONDS)
+            ;; Two schedules of the same id at once: the one replaced here must not run on unreferenced.
             [before _] (swap-vals! category-folder-scans assoc id scheduled)]
         (when-let [^ScheduledFuture existing (get before id)]
           (.cancel existing false))))
@@ -1690,8 +1674,7 @@
     (swap! connections dissoc id)
     ;; Nothing is registered under this id any more, so the store listener ignores its CLOSED event by
     ;; itself; the marker would otherwise outlive the connection.
-    (swap! intentional-closes disj id)
-    (forget-disconnected-cache!)))
+    (swap! intentional-closes disj id)))
 
 (defn disconnect-all
   "Close every registered connection. One connection that fails to close must not keep the others open."
@@ -1806,36 +1789,26 @@
           (.cancel ^ScheduledFuture scheduled-future true)))
     connection-data))
 
-(defn id-from-connection [connection-data] (get-in connection-data [:config :id]))
-
 (defn open-folder-for-bulk-read
   "Open folder-name on a DEDICATED Store connection, separate from the monitoring connection.
    Bulk reading and the IDLE monitor therefore never share a connection or folder object, which
    avoids deadlocking the monitored folder's IDLE. Returns a handle to close with close-folder-for-bulk-read."
   [connection-data folder-name]
-  (let [connection-config (:config connection-data)]
-    (when (oauth2? connection-config) (refresh-access-token connection-config))
-    (let [^Store store (login connection-config)]
-      (try
-        (let [^IMAPFolder folder (open-folder-in-store store folder-name)]
-          {:store store
-           :folder folder
-           :message-count (.getMessageCount folder)
-           :connection-id (id-from-connection connection-data)})
-        (catch Exception e
-          ;; Opening/counting failed - don't leak the just-opened Store.
-          (try (.close store) (catch Exception _ nil))
-          (throw e))))))
+  (let [^Store store (dedicated-login (:config connection-data))]
+    (try
+      (let [^IMAPFolder folder (open-folder-in-store store folder-name)]
+        {:store store
+         :folder folder
+         :message-count (.getMessageCount folder)
+         :connection-id (get-in connection-data [:config :id])})
+      (catch Exception e
+        ;; Opening/counting failed - don't leak the just-opened Store.
+        (attempt-close-step! "closing a bulk-read store" #(.close store))
+        (throw e)))))
 
-(defn close-folder-for-bulk-read [bulk-handle]
-  (let [^Folder folder (:folder bulk-handle)
-        ^Store store (:store bulk-handle)]
-    (when (some? folder)
-      (try (when (.isOpen folder) (.close folder false))
-           (catch Exception e (t/log! {:level :error :error e} "Error closing bulk-read folder"))))
-    (when (some? store)
-      (try (.close store)
-           (catch Exception e (t/log! {:level :error :error e} "Error closing bulk-read store"))))))
+(defn close-folder-for-bulk-read [{:keys [folder ^Store store]}]
+  (attempt-close-step! "closing a bulk-read folder" #(close-folder-without-expunge! folder))
+  (attempt-close-step! "closing a bulk-read store" #(when store (.close store))))
 
 (defn received-since-message-numbers
   "The sequence numbers (ascending) of the messages of an open folder that were received on or after the
@@ -1862,33 +1835,25 @@
                                      (vals @connections))]
     (some (fn [^ConnectionData cd]
             (when (connected? cd)
-              (some (fn [folder-name]
-                      (let [bulk (try (open-folder-for-bulk-read cd folder-name)
-                                      (catch Exception e
-                                        (t/log! {:level :warn :error e} ["Could not open folder" folder-name "while re-fetching" message-id])
-                                        nil))]
-                        (when bulk
-                          (try
-                            (when-let [^IMAPMessage msg (first (find-by-message-id (:folder bulk) message-id))]
+              ;; One Store per account for all its candidate folders.
+              (try
+                (with-dedicated-store (:config cd)
+                  (fn [_ folder-named _]
+                    (some (fn [folder-name]
+                            (when-let [^IMAPMessage msg (try (first (find-by-message-id (folder-named folder-name) message-id))
+                                                             (catch Exception e
+                                                               (t/log! {:level :warn :error e} ["Could not search" folder-name "while re-fetching" message-id])
+                                                               nil))]
                               (set-message-as-peek msg)
-                              (message->email msg))
-                            (finally (close-folder-for-bulk-read bulk))))))
-                    (candidate-folders cd))))
+                              (message->email msg)))
+                          (candidate-folders cd))))
+                (catch Exception e
+                  (t/log! {:level :warn :error e} ["Could not connect to" (-> cd :config :user) "while re-fetching" message-id])
+                  nil))))
           ordered-connections)))
 
-(defmulti connect (fn [config _] (:auth-type config)))
-
-(defmethod connect "oauth2" [connection-config context]
-  (refresh-access-token connection-config)
-  (try (let [connection-data (-> (construct-connection-data connection-config context)
-                                 (start-monitoring context)
-                                 (schedule-health-checks context)
-                                 (schedule-category-folder-scans context))]
-         (backfill-monitored-folder! connection-data context)
-         connection-data)
-       (catch AuthenticationFailedException e (t/log! :error e))))
-
-(defmethod connect :default [connection-config context]
+(defn connect [connection-config context]
+  (when (oauth2? connection-config) (refresh-access-token connection-config))
   (let [connection-data (-> (construct-connection-data connection-config context)
                             (start-monitoring context)
                             (schedule-health-checks context)
@@ -1899,15 +1864,11 @@
 (defn connection-id-for-email
   "Tries to find out the id of the connection the email belongs to. Returns nil if no active connection is found."
   [connection-data-vec email]
-  (loop  [connections connection-data-vec
-          result nil]
-    (if (or (some? result) (nil? (seq connections)))
-      result
-      (let [^ConnectionData connection (first connections)
-            recipients (filterv #(= :receiver (:type %)) (:participants email))
-            connection-user (get-in connection [:config :user])
-            match (get (filterv (fn [sender] (= (:address sender) connection-user)) recipients) 0)]
-        (if (some? match) (recur (rest connections) (get-in connection [:config :id])) (recur (rest connections) nil))))))
+  (let [recipients (set (keep #(when (= :receiver (:type %)) (:address %)) (:participants email)))]
+    (some (fn [connection]
+            (when (contains? recipients (get-in connection [:config :user]))
+              (get-in connection [:config :id])))
+          connection-data-vec)))
 
 (defrecord ImapClient []
   int/EmailClient
@@ -1949,14 +1910,9 @@
       (set-message-as-peek message)
       (message-id-of message)))
   (nth-message-identity-from-folder [_ n folder]
-    (let [^IMAPMessage message (.getMessage ^IMAPFolder folder n)
-          attempt (fn [f] (try (f) (catch Exception _ nil)))]
+    (let [^IMAPMessage message (.getMessage ^IMAPFolder folder n)]
       (set-message-as-peek message)
-      {:uid (attempt #(.getUID ^IMAPFolder folder message))
-       :uid-validity (attempt #(.getUIDValidity ^IMAPFolder folder))
-       :message-id (attempt #(message-id-of message))
-       :subject (attempt #(try (.getSubject message)
-                               (catch MessagingException _ (decode-header-text (raw-header message "Subject")))))}))
+      (message-identity folder message)))
   (email-by-uid-from-folder [_ uid folder]
     (when-let [^IMAPMessage message (.getMessageByUID ^IMAPFolder folder (long uid))]
       (set-message-as-peek message)

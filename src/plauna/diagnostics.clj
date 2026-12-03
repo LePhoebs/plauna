@@ -9,9 +9,10 @@
    - an on-demand full thread dump (used by the /admin/threads endpoint),
    - a default uncaught-exception handler so a thread that dies silently still leaves a log entry."
   (:require [clojure.string :as str]
+            [plauna.util.async :as async-utils]
             [taoensso.telemere :as t])
   (:import (java.lang.management ManagementFactory ThreadInfo ThreadMXBean)
-           (java.util.concurrent Executors ScheduledExecutorService ThreadFactory TimeUnit)))
+           (java.util.concurrent Executors ScheduledExecutorService TimeUnit)))
 
 (set! *warn-on-reflection* true)
 
@@ -46,23 +47,14 @@
         (str "===== DEADLOCK DETECTED (" (alength ids) " threads involved) =====\n"
              (str/join "\n" (map format-thread-info infos)))))))
 
-(defn log-thread-dump!
-  "Log a full thread dump at :warn. reason is a short string describing why it was taken."
-  [reason]
-  (t/log! :warn (str "Thread dump (" reason "):\n" (thread-dump-string))))
-
 (defonce ^:private watchdog (atom nil))
-
-(defn- watchdog-thread-factory []
-  (reify ThreadFactory
-    (newThread [_ r] (doto (Thread. ^Runnable r "plauna-watchdog") (.setDaemon true)))))
 
 (defn start-watchdog!
   "Start a daemon task that checks for JVM deadlocks every interval-seconds and logs the stack traces
    of any deadlocked threads at :error. No-op if already running."
   [interval-seconds]
   (when (nil? @watchdog)
-    (let [^ScheduledExecutorService ex (Executors/newSingleThreadScheduledExecutor (watchdog-thread-factory))]
+    (let [^ScheduledExecutorService ex (Executors/newSingleThreadScheduledExecutor (async-utils/daemon-thread-factory "plauna-watchdog"))]
       (.scheduleWithFixedDelay ex
                                ^Runnable (fn []
                                            (try

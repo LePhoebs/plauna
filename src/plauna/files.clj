@@ -6,7 +6,7 @@
             [taoensso.telemere :as t]
             [plauna.messaging :as messaging]
             [plauna.core.events :as events])
-  (:import [java.io File]
+  (:import [java.io File FileOutputStream]
            [java.nio.charset StandardCharsets]
            [java.nio.file AtomicMoveNotSupportedException CopyOption Files StandardCopyOption]
            [java.nio.file.attribute FileAttribute]))
@@ -60,55 +60,43 @@
                (when-let [language (file-language (.getName f))]
                  {:file f :language language})))))
 
-(defn- model-file-for-write [^String language model]
+(defn model-file
+  "The model file of a language and categorization model: models of different algorithms are kept side
+   by side."
+  ^File [^String language model]
   (io/file (file-dir) (str "train-" (checked-language language) "-" model ".bin")))
 
-(defn model-file
-  "Return a model file. The two-argument form keeps Naive Bayes and MaxEnt side by side. For Naive
-   Bayes it transparently reads the legacy train-<lang>.bin name until that model is retrained."
-  ([^String language]
-   ^File (io/file (file-dir) (str "train-" (checked-language language) ".bin")))
-  ([^String language model]
-   (let [specific (model-file-for-write language model)
-         legacy (model-file language)]
-     ^File (if (and (= "naive-bayes" model)
-                    (not (.exists ^File specific))
-                    (.exists ^File legacy))
-             legacy
-             specific))))
+(defn write-atomically!
+  "Write target through a temporary sibling file that replaces it only once write-fn (given the
+   temporary file's output stream) completed and the data reached the disk: readers see the previous or
+   the new content, never a part of it. The temporary file is readable by its owner only (a POSIX
+   temporary file is), and the move carries that over to target. Returns target as a File."
+  ^File [target write-fn]
+  (let [target-path (.toAbsolutePath (.toPath (io/file target)))
+        _ (io/make-parents (.toFile target-path))
+        temp-path (Files/createTempFile (.getParent target-path) (str "." (.getFileName target-path) "-") ".tmp"
+                                        (make-array FileAttribute 0))]
+    (try
+      (with-open [out (FileOutputStream. (.toFile temp-path))]
+        (write-fn out)
+        (.sync (.getFD out)))
+      (try
+        (Files/move temp-path target-path (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
+                                                                  StandardCopyOption/REPLACE_EXISTING]))
+        (catch AtomicMoveNotSupportedException _
+          ;; A completed sibling file is still safer than writing to the target directly. Most local file
+          ;; systems implement this replacement as a rename even without the explicit flag.
+          (t/log! :warn ["Atomic file moves are not supported for" (str target-path) "- replacing it with a regular move."])
+          (Files/move temp-path target-path (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
+      (.toFile target-path)
+      (finally
+        (Files/deleteIfExists temp-path)))))
 
 (defn write-model-file-atomically!
-  "Write a model to a temporary sibling file and publish it only after writing completed successfully.
-   Readers therefore see either the previous complete model or the new complete model, never a partially
-   serialized file. write-fn receives the temporary file's output stream."
-  ([language write-fn]
-   (write-model-file-atomically! language nil write-fn))
-  ([language model write-fn]
-  (let [^File target-file (if model
-                            (model-file-for-write language model)
-                            (model-file language))]
-    (io/make-parents target-file)
-    (let [target-path (.toPath target-file)
-          parent-path (.getParent target-path)
-          prefix (str "." (.getFileName target-path) "-")
-          temp-path (Files/createTempFile parent-path prefix ".tmp" (make-array FileAttribute 0))]
-      (try
-        (with-open [os (io/output-stream (.toFile temp-path))]
-          (write-fn os))
-        (try
-          (Files/move temp-path target-path
-                      (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
-                                              StandardCopyOption/REPLACE_EXISTING]))
-          (catch AtomicMoveNotSupportedException _
-            ;; A completed sibling file is still safer than writing directly to the live model. Most
-            ;; local filesystems implement this replacement as a rename even without the explicit flag.
-            (t/log! :warn ["Atomic file moves are not supported for" target-path
-                           "- replacing the completed model with a regular move."])
-            (Files/move temp-path target-path
-                        (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
-        target-file
-        (finally
-          (Files/deleteIfExists temp-path)))))))
+  "Write a model with write-atomically!: categorization sees the previous or the new complete model,
+   never a partially serialized file."
+  [language model write-fn]
+  (write-atomically! (model-file language model) write-fn))
 
 (defn delete-training-files [] (doseq [file (training-files)] (io/delete-file (:file file))))
 

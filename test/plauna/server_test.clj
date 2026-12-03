@@ -37,6 +37,14 @@
     (is (not (re-find #"(?i)\bAS\s+interval\b" sql))))
   "E-mails are aggregated by year in SQL instead of returning one row per timestamp")
 
+(use-fixtures :each
+  (fn [test]
+    ;; Every setting at its default, whatever the settings.json of the machine running the tests holds
+    ;; (a session generation other than 0 would end every test session).
+    (with-redefs [plauna.settings/fetch-setting (constantly nil)]
+      (swap! preferences/cache empty)
+      (try (test) (finally (swap! preferences/cache empty))))))
+
 (defn- ok-handler [_] {:status 200 :body "secret"})
 
 (deftest automatic-training-starts-once-and-stops-with-plauna
@@ -729,11 +737,10 @@
   "A leaked cookie is worthless after the password changes or a month has passed")
 
 (deftest a-logout-ends-the-session-for-every-copy-of-its-cookie
-  (let [settings (atom {})
-        fetch-before @preferences/fetch-fn]
+  (let [settings (atom {})]
     (with-redefs [preferences/session-generation (fn [] 0)
-                  plauna.settings/swap-settings! (fn [f] (swap! settings f))]
-      (reset! preferences/fetch-fn (fn [k] (get @settings (keyword (name k)))))
+                  plauna.settings/swap-settings! (fn [f] (swap! settings f))
+                  plauna.settings/fetch-setting (fn [k] (get @settings (keyword (name k))))]
       (try
         (clojure.core.cache.wrapped/evict preferences/cache :revoked-sessions)
         (let [handler (server/wrap-authentication ok-handler)
@@ -756,7 +763,6 @@
               "A new login works")
           (is (= #{(:session-id session)} (set (keys (:revoked-sessions @settings))))))
         (finally
-          (reset! preferences/fetch-fn fetch-before)
           (clojure.core.cache.wrapped/evict preferences/cache :revoked-sessions))))))
 
 (deftest pending-toasts-are-taken-atomically

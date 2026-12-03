@@ -1,9 +1,20 @@
 (ns plauna.preferences-test
   (:require [plauna.preferences :as sut]
+            [plauna.settings :as settings]
             [clojure.core.cache :as c]
             [clojure.test :as t]))
 
-(defn return-fn-for-preferences [returns] (swap! sut/fetch-fn (fn [_] (fn [_] returns))))
+(defn return-fn-for-preferences
+  "Make every setting read return returns from now on (until the next call or the end of the test run)."
+  [returns]
+  (alter-var-root #'settings/fetch-setting (constantly (fn [_] returns))))
+
+(def ^:private real-fetch-setting settings/fetch-setting)
+
+(t/use-fixtures :each (fn [test]
+                        (try (test)
+                             (finally (alter-var-root #'settings/fetch-setting (constantly real-fetch-setting))
+                                      (swap! sut/cache (fn [_] (c/ttl-cache-factory {} :ttl 6000)))))))
 
 (t/deftest fetch-returns-default
   (swap! sut/cache (fn [_] (c/ttl-cache-factory {} :ttl 1)))
@@ -53,9 +64,6 @@
     (with-redefs-fn {#'plauna.settings/settings-path (constantly path)}
       (fn []
         (spit path "{}")
-        (java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. path)) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-r--r--"))
-        (plauna.settings/restrict-permissions!)
-        (t/is (= "rw-------" (permissions)) "An older file is restricted at startup")
         (java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. path)) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-r--r--"))
         (plauna.settings/save-settings! {:session-key "k"})
         (t/is (= "rw-------" (permissions)))
