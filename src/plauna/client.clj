@@ -102,8 +102,8 @@
   (.getStore ^Session (config->session connection-config) "imap"))
 
 (defn login
-  "Log store in to the account, by default a new Store apart from the IDLE monitor's (the caller closes
-   it). An OAuth connection refreshes its access token first (see refresh-access-token)."
+  "Log store in to the account, by default a new Store that the caller closes. An OAuth connection
+   refreshes its access token first (see refresh-access-token)."
   (^Store [connection-config ^Store store]
    (if (oauth2? connection-config)
      (do (refresh-access-token connection-config)
@@ -984,9 +984,13 @@
             flag-color-of (memoize category-flag-color)]
         (with-dedicated-store (:config connection-data)
           (fn [^Store store folder-named _]
-            (let [target-exists? (memoize (folder-creator store))
-                  ;; A deleted source folder is tried once, not again for every e-mail recorded in it.
+            (let [;; A deleted source folder is tried once, and so is a target folder the server refuses
+                  ;; to create - not again for every e-mail of it.
                   missing-folders (volatile! #{})
+                  refused-targets (volatile! #{})
+                  target-exists? (memoize (fn [folder-name]
+                                            (or ((folder-creator store) folder-name)
+                                                (do (vswap! refused-targets conj folder-name) false))))
                   monitored (-> connection-data :config :folder)
                   ;; Folder names are resolved once per category, on this Store: the IDLE monitor's Store
                   ;; must not carry a batch's traffic.
@@ -1011,6 +1015,9 @@
 
                                     (contains? @missing-folders source-folder-name)
                                     :not-found
+
+                                    (contains? @refused-targets target-folder-name)
+                                    false
 
                                     :else
                                     (move-on-store! id folder-named target-exists? source-folder-name target-folder-name

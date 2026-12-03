@@ -39,9 +39,10 @@ All notable changes to this project will be documented in this file.
 
 - The e-mail list's date range uses the browser's own date fields ("From" and "Until") instead of the
   flatpickr calendar, which is no longer shipped.
-- A dropped IMAP connection is repaired by the periodic health check (every 60 seconds by default),
-  which also catches up on the mail missed meanwhile; the extra listener that reconnected a few
-  seconds after a drop is removed.
+- A dropped IMAP connection is repaired by the periodic health check (every 60 seconds by default,
+  the first time two minutes after connecting), which also catches up on the mail missed meanwhile.
+  The connection listener adopted from upstream Plauna, which reconnected a few seconds after a drop,
+  is removed.
 - Toasts appear on every page, also on those that showed none before (login settings, new account,
   statistics, database).
 
@@ -499,10 +500,6 @@ All notable changes to this project will be documented in this file.
   parse runs and, with a single configured account, from that account). Moves and re-fetches try that
   account first instead of guessing from the recipient address; the other active connections remain
   the fallback when it does not hold the message. Adopted from upstream Plauna.
-- React to the IMAP server closing the connection right away: a connection listener on the store
-  schedules the same reconnect-and-catch-up the periodic health check performs, a few seconds after
-  the drop, instead of waiting for the next health-check interval; listener and health check are
-  serialized per connection so a drop is never repaired twice at once. Adopted from upstream Plauna.
 - The connection page reloads itself while a parse, retry or batch move runs by polling a small
   status endpoint, and never while a form field is being edited.
 - Model training runs in the background and shows a live progress page with a progress bar, a

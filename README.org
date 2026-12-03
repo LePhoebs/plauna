@@ -52,7 +52,7 @@ You can parse your e-mails from mbox files or directly by connecting to your IMA
 
 - Each e-mail remembers the IMAP account and folder it was read from, so moving or re-fetching it goes straight to that account instead of guessing from the recipient address and trying every connection.
 
-- Recovery from dropped IMAP connections: the periodic health check (every 60 seconds by default) reconnects a dropped connection and catches up on the mail missed meanwhile. A connection that could not be established at startup (the mail server was still booting) is retried automatically, with a pause that doubles after every failed attempt (2, 4, 8 ... minutes, at most an hour), so a wrong password does not flood the provider with logins.
+- Recovery from dropped IMAP connections: the periodic health check (every 60 seconds by default, the first time two minutes after connecting) reconnects a dropped connection and catches up on the mail missed meanwhile. A connection that could not be established at startup (the mail server was still booting) is retried automatically, with a pause that doubles after every failed attempt (2, 4, 8 ... minutes, at most an hour), so a wrong password does not flood the provider with logins.
 
 - Plauna never downloads attachments: only the text parts of a message are fetched from the IMAP server, so a mailbox full of large attachments is read as quickly as one without.
 
