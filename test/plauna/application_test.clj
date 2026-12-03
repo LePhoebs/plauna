@@ -86,18 +86,24 @@
         "auth-type 'oauth2' with auth provider and access token but no refresh token calls client login and returns ok")))
 
 (defn- stub-emails-db
-  "A reify int/DB with every method fetch-emails needs beyond fetch-emails itself: the three
-   distinct-value lookups and fetch-header-categories (all empty by default, ignoring whatever
-   other-filters-where they're called with) plus fetch-categories. capture-fn receives the
-   customization clause passed to fetch-emails; result is what fetch-emails should return."
-  [capture-fn result]
-  (reify int/DB
-    (fetch-categories [_] [])
-    (fetch-distinct-subjects [_ _] [])
-    (fetch-distinct-senders [_ _] [])
-    (fetch-distinct-recipients [_ _] [])
-    (fetch-header-categories [_ _] [])
-    (fetch-emails [_ _ customization] (capture-fn customization) result)))
+  "A reify int/DB with every method fetch-emails needs: the categories, the three distinct-value
+   lookups and fetch-header-categories (all empty by default, ignoring whatever other-filters-where
+   they're called with), fetch-emails and fetch-parse-batch. With capture-fn and result, capture-fn
+   receives the customization clause passed to fetch-emails and result is what it returns. With a map,
+   each given function ({:subjects :senders :recipients :header-categories} of where, :emails of entity
+   and customization, :parse-batch of id) or :categories list replaces its default."
+  ([capture-fn result] (stub-emails-db {:emails (fn [_ customization] (capture-fn customization) result)}))
+  ([{:keys [categories subjects senders recipients header-categories emails parse-batch]
+     :or {categories [] subjects (constantly []) senders (constantly []) recipients (constantly [])
+          header-categories (constantly []) emails (constantly {:data [] :total 0}) parse-batch (constantly nil)}}]
+   (reify int/DB
+     (fetch-categories [_] categories)
+     (fetch-distinct-subjects [_ where] (subjects where))
+     (fetch-distinct-senders [_ where] (senders where))
+     (fetch-distinct-recipients [_ where] (recipients where))
+     (fetch-header-categories [_ where] (header-categories where))
+     (fetch-emails [_ entity customization] (emails entity customization))
+     (fetch-parse-batch [_ id] (parse-batch id)))))
 
 (deftest emails-query-filter-wo-search
   (let [query (atom "")
@@ -497,14 +503,8 @@
 
 (deftest fetch-emails-applies-batch-filter
   (let [captured (atom nil)
-        db (reify int/DB
-             (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-parse-batch [_ id] (when (= "run-1" id) {:id id :folder "Old" :processed 100}))
-             (fetch-emails [_ _ customization] (reset! captured customization) {:data [] :total 0}))
+        db (stub-emails-db {:parse-batch (fn [id] (when (= "run-1" id) {:id id :folder "Old" :processed 100}))
+                            :emails (fn [_ customization] (reset! captured customization) {:data [] :total 0})})
         result (app/fetch-emails {:db db} {:batch "run-1" :size 20})]
     (is (= [:in :headers.message-id {:select [:parse-batch-emails.message-id]
                                      :from [:parse-batch-emails]
@@ -697,17 +697,6 @@
       "Unsorted input is handled; runs are ascending")
   "Prefetching one FETCH per run keeps a date search with gaps from loading the envelopes in between.")
 
-(deftest fetch-emails-applies-date-filter
-  (let [captured (atom nil)
-        db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
-    (app/fetch-emails {:db db} {:filter "all" :search-text nil
-                                :page 1 :size 20 :date-from "2026-06-01" :date-to "2026-06-30"})
-    (let [where-flat (flatten (:where @captured))]
-      (is (some #{:>=} where-flat) "Lower date bound is present")
-      (is (some #{:<} where-flat) "Upper date bound is present")
-      (is (some #{:headers.date} where-flat) "Filters on the date column")))
-  "Date-from/date-to are translated into a date-range filter on the email date")
-
 (deftest fetch-emails-interprets-calendar-dates-in-the-configured-time-zone
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
@@ -754,15 +743,16 @@
       (is (seq likes) "The content search produces a LIKE clause")
       (doseq [[_ _ [_ pattern escape-char]] likes]
         (is (= "%a\\_b\\%c\\\\d%" pattern) "LIKE wildcards and the escape char itself are escaped")
-        (is (= "\\" escape-char) "An explicit ESCAPE character is set (SQLite has no default)"))))
+        (is (= "\\" escape-char) "An explicit ESCAPE character is set"))))
   "User input containing % _ or \\ matches literally instead of acting as LIKE wildcards")
 
-(deftest fetch-emails-no-content-filter-when-blank
+(deftest fetch-emails-no-filter-when-blank
   (let [captured (atom nil)
         db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
-    (app/fetch-emails {:db db} {:filter "all" :search-text nil :page 1 :size 20})
+    (app/fetch-emails {:db db} {:filter "all" :search-text nil :subject-values nil :category-ids nil :page 1 :size 20})
     (is (not (contains? @captured :where))))
-  "A blank Search Text adds no filter")
+  "A blank Search Text and absent subject or category selections (the default, where all boxes render
+   checked) add no filter")
 
 (deftest fetch-emails-applies-subject-values-filter
   (let [captured (atom nil)
@@ -770,13 +760,6 @@
     (app/fetch-emails {:db db} {:filter "all" :subject-values ["Invoice" "Newsletter"] :page 1 :size 20})
     (is (= {:where [:in :headers.subject ["Invoice" "Newsletter"]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Checked subjects are translated into an IN filter on the subject column")
-
-(deftest fetch-emails-no-subject-values-filter-when-empty
-  (let [captured (atom nil)
-        db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
-    (app/fetch-emails {:db db} {:filter "all" :subject-values nil :page 1 :size 20})
-    (is (not (contains? @captured :where))))
-  "An absent subject selection (the default, where all boxes render checked) adds no filter")
 
 (deftest fetch-emails-applies-subject-values-exclude-filter
   (let [captured (atom nil)
@@ -856,13 +839,7 @@
 
 (deftest fetch-emails-clamps-page-size
   (let [captured (atom nil)
-        db (reify int/DB
-             (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ entity-clause _] (reset! captured entity-clause) {:data [] :total 0}))]
+        db (stub-emails-db {:emails (fn [entity-clause _] (reset! captured entity-clause) {:data [] :total 0})})]
     (app/fetch-emails {:db db} {:filter "all" :page 1 :size 0})
     (is (= 1 (:size (:page @captured))) "A size of 0 is clamped up to 1, never an invalid LIMIT")
     (app/fetch-emails {:db db} {:filter "all" :page 1 :size 100000})
@@ -889,13 +866,6 @@
     (app/fetch-emails {:db db} {:filter "all" :category-ids ["1" app/uncategorized-token] :page 1 :size 20})
     (is (= {:where [:or [:in :metadata.category [1]] [:= :metadata.category nil]] :order-by [[:date :desc] [:headers.message-id :desc]]} @captured)))
   "Selecting both real categories and 'n/a' ORs the two conditions together")
-
-(deftest fetch-emails-no-category-filter-when-empty
-  (let [captured (atom nil)
-        db (stub-emails-db #(reset! captured %) {:data [] :total 0})]
-    (app/fetch-emails {:db db} {:filter "all" :category-ids nil :page 1 :size 20})
-    (is (not (contains? @captured :where))))
-  "No category-ids selected (the default, before any checkbox is unchecked) adds no filter")
 
 (deftest fetch-emails-applies-category-ids-exclude-filter
   ;; The checklist UI submits an -exclude param instead of -ids once more than half the checkboxes
@@ -960,13 +930,7 @@
   ;; but never the From filter's own selection - otherwise picking a sender would immediately narrow
   ;; the From dropdown down to just that one sender.
   (let [captured-where (atom :not-called)
-        db (reify int/DB
-             (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ where] (reset! captured-where where) [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))]
+        db (stub-emails-db {:senders (fn [where] (reset! captured-where where) [])})]
     (app/filter-checklist {:db db} {:category-ids ["1"] :from-keys ["some-key"]} :from)
     (is (= [:in :metadata.category [1]] @captured-where)
         "Scoped to the category filter only; the From filter itself is not applied to its own checklist"))
@@ -974,13 +938,7 @@
 
 (deftest filter-checklist-scopes-subject-to-other-active-filters
   (let [captured-where (atom :not-called)
-        db (reify int/DB
-             (fetch-categories [_] [])
-             (fetch-distinct-subjects [_ where] (reset! captured-where where) [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ _] [])
-             (fetch-emails [_ _ _] {:data [] :total 0}))]
+        db (stub-emails-db {:subjects (fn [where] (reset! captured-where where) [])})]
     (app/filter-checklist {:db db} {:from-keys ["some-key"] :subject-values ["Invoice"]} :subject)
     (let [flat (tree-seq coll? seq @captured-where)]
       (is (some #{"some-key"} flat) "The From filter is applied")
@@ -990,16 +948,11 @@
 (defn- sender-db
   "A DB whose sender lookup answers from senders (rows of contacts) and records each where-clause."
   [senders calls]
-  (reify int/DB
-    (fetch-categories [_] [])
-    (fetch-distinct-subjects [_ _] [])
-    (fetch-distinct-senders [_ where] (swap! calls conj where)
-      (if (some #{:communications.contact-key} (tree-seq coll? seq where))
-        (filterv #(= "zed" (:contact_key %)) [{:contact_key "zed" :name "Zed" :address "zed@example.com"}])
-        senders))
-    (fetch-distinct-recipients [_ _] [])
-    (fetch-header-categories [_ _] [])
-    (fetch-emails [_ _ _] {:data [] :total 0})))
+  (stub-emails-db {:senders (fn [where]
+                              (swap! calls conj where)
+                              (if (some #{:communications.contact-key} (tree-seq coll? seq where))
+                                (filterv #(= "zed" (:contact_key %)) [{:contact_key "zed" :name "Zed" :address "zed@example.com"}])
+                                senders))}))
 
 (deftest filter-checklist-keeps-a-selected-sender-that-fell-off-a-cut-off-list
   ;; A sender found through the server-side search and applied must still be in the checklist after
@@ -1031,13 +984,8 @@
 
 (deftest filter-checklist-scopes-category-to-other-active-filters
   (let [captured-where (atom :not-called)
-        db (reify int/DB
-             (fetch-categories [_] [{:id 1 :name "Work"} {:id 2 :name "Personal"}])
-             (fetch-distinct-subjects [_ _] [])
-             (fetch-distinct-senders [_ _] [])
-             (fetch-distinct-recipients [_ _] [])
-             (fetch-header-categories [_ where] (reset! captured-where where) [{:category 1}])
-             (fetch-emails [_ _ _] {:data [] :total 0}))
+        db (stub-emails-db {:categories [{:id 1 :name "Work"} {:id 2 :name "Personal"}]
+                            :header-categories (fn [where] (reset! captured-where where) [{:category 1}])})
         params {:from-keys ["alice-key"] :category-ids ["1"] :filters "on"}
         result (app/fetch-emails {:db db} params)
         _ (is (= :not-called @captured-where) "The list loads without a category checklist")
