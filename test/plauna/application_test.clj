@@ -136,120 +136,63 @@
       (is (some #{"%---%"} params))))
   "A non-blank query that has no indexable token must not silently become an unfiltered search")
 
+(def ^:private folder-client
+  "An EmailClient without accounts that accepts creating category folders."
+  (reify int/EmailClient
+    (connections [_] {})
+    (create-category-directories! [_ _ _] nil)))
+
 (deftest create-a-category
   (let [db-called (atom false)
         client-called (atom false)
-        database (reify int/DB (save-category [_ _ _ _ _ _ _] (swap! db-called (fn [_] true))))
+        database (reify int/DB (save-category [_ _ _ _ _ _ _] (reset! db-called true)))
         client (reify int/EmailClient
                  (connections [_] {"does not matter" "some-data"})
-                 (create-category-directories! [_ _ _] (swap! client-called (fn [_] true))))]
+                 (create-category-directories! [_ _ _] (reset! client-called true)))]
     (app/create-new-category! {:db database :client client} "test" nil nil)
     (is (= true @db-called))
     (is (= true @client-called)))
   "Creating a new category makes correct database and client calls")
 
-(deftest create-category-passes-through-a-valid-color
-  (let [captured-color (atom :not-called)
-        database (reify int/DB (save-category [_ _ _ color _ _ _] (reset! captured-color color)))
-        client (reify int/EmailClient
-                 (connections [_] {})
-                 (create-category-directories! [_ _ _] nil))]
-    (app/create-new-category! {:db database :client client} "test" nil "#3b82f6")
-    (is (= "#3b82f6" @captured-color)))
-  "A valid hex color is saved as-is")
-
-(deftest create-category-drops-an-invalid-color
-  (let [captured-color (atom :not-called)
-        database (reify int/DB (save-category [_ _ _ color _ _ _] (reset! captured-color color)))
-        client (reify int/EmailClient
-                 (connections [_] {})
-                 (create-category-directories! [_ _ _] nil))]
-    (app/create-new-category! {:db database :client client} "test" nil "javascript:alert(1)")
-    (is (nil? @captured-color))
-    (app/create-new-category! {:db database :client client} "test" nil "")
-    (is (nil? @captured-color)))
-  "An invalid or blank color is saved as nil rather than trusted verbatim")
+(deftest a-new-category-keeps-only-a-valid-color
+  (doseq [[color saved] [["#3b82f6" "#3b82f6"] ["javascript:alert(1)" nil] ["" nil]]]
+    (let [captured (atom :not-called)
+          database (reify int/DB (save-category [_ _ _ color _ _ _] (reset! captured color)))]
+      (app/create-new-category! {:db database :client folder-client} "test" nil color)
+      (is (= saved @captured) (pr-str color))))
+  "A valid hex color is saved as it is, an invalid or blank one as nil rather than trusted verbatim")
 
 (deftest update-category-passes-through-destination-and-color
   (let [captured (atom nil)
-        database (reify int/DB (update-category [_ id destination-folder color _ _ _] (reset! captured [id destination-folder color])))
-        client (reify int/EmailClient
-                 (connections [_] {})
-                 (create-category-directories! [_ _ _] nil))]
-    (app/update-category! {:db database :client client} "7" "test" "Archive/Test" "#ff0000" {})
+        database (reify int/DB (update-category [_ id destination-folder color _ _ _] (reset! captured [id destination-folder color])))]
+    (app/update-category! {:db database :client folder-client} "7" "test" "Archive/Test" "#ff0000" {})
     (is (= ["7" "Archive/Test" "#ff0000"] @captured)))
   "update-category! forwards the trimmed destination folder and the validated color")
 
-(deftest move-email-without-connections
-  (let [client (reify int/EmailClient
-                 (connections [_] {})
-                 (connection-id-for-email [_ _ _] nil))
-        test-result (app/move-email-to-category {} "test" {:client client})]
-    (is (= :error (:result test-result))))
-  "If there are no connections, just moving email returns an error result.")
+(defn- moving-client
+  "An EmailClient with the accounts ids (in this order), guessing the account guess from the recipient
+   address; a move on account id answers (answer id) and is noted in tried (optional)."
+  ([ids guess answer] (moving-client ids guess answer (atom [])))
+  ([ids guess answer tried]
+   (reify int/EmailClient
+     (connections [_] (into (array-map) (map (fn [id] [id {:config {:id id}}])) ids))
+     (connection-id-for-email [_ _ _] guess)
+     (move-email-between-categories [_ id _ _ _ _] (swap! tried conj id) (answer id)))))
 
-(deftest move-email-with-guessed-connection-id-success
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test" {}})
-                 (connection-id-for-email [_ _ _] "test")
-                 (move-email-between-categories [_ _ _ _ _ _] true))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :ok (:result test-result))))
-  "Successfully moving an email with a guessed connection id returns result :ok")
-
-(deftest move-email-with-guessed-connection-id-error
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test" {}})
-                 (connection-id-for-email [_ _ _] "test")
-                 (move-email-between-categories [_ _ _ _ _ _] false))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :error (:result test-result))))
-  "Unsuccessfully moving an email with a guessed connection id returns result :error")
-
-(deftest move-email-with-guessed-connection-id-not-found
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test" {}})
-                 (connection-id-for-email [_ _ _] "test")
-                 (move-email-between-categories [_ _ _ _ _ _] :not-found))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :not-found (:result test-result))))
-  "A successfully searched source folder without the message remains distinguishable from a general move error")
-
-(deftest move-email-without-guessed-connection-id-success
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test1" {:config {:id "test1"}} "test2" {:config {:id "test2"}}})
-                 (connection-id-for-email [_ _ _] nil)
-                 (move-email-between-categories [_ id _ _ _ _] (= id "test2")))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :ok (:result test-result))))
-  "Successfully moving an email without guessed connection id returns result :ok even if the process failed in some other connection.")
-
-(deftest move-email-without-guessed-connection-id-error
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test1" {:config {:id "test1"}} "test2" {:config {:id "test2"}}})
-                 (connection-id-for-email [_ _ _] nil)
-                 (move-email-between-categories [_ id _ _ _ _] (= id "test3")))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :error (:result test-result))))
-  "Unsuccessfully moving an email without guessed connection id returns result :error")
-
-(deftest move-email-without-guessed-connection-id-not-found
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test1" {:config {:id "test1"}} "test2" {:config {:id "test2"}}})
-                 (connection-id-for-email [_ _ _] nil)
-                 (move-email-between-categories [_ _ _ _ _ _] :not-found))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :not-found (:result test-result))))
-  "When every connected account was searched without a match, the result is :not-found")
-
-(deftest move-email-does-not-mask-a-general-error-as-not-found
-  (let [client (reify int/EmailClient
-                 (connections [_] {"test1" {:config {:id "test1"}} "test2" {:config {:id "test2"}}})
-                 (connection-id-for-email [_ _ _] nil)
-                 (move-email-between-categories [_ id _ _ _ _] (if (= id "test1") :not-found false)))
-        test-result (app/move-email-to-category {} "test-cat" {:client client})]
-    (is (= :error (:result test-result))))
-  "A disconnected or otherwise failed account keeps the aggregate result generic even if another account reports :not-found")
+(deftest moving-an-e-mail-sums-up-the-answers-of-the-accounts
+  (doseq [[situation ids guess answer expected]
+          [["without accounts the move fails" [] nil (constantly true) :error]
+           ["the guessed account moves it" ["test"] "test" (constantly true) :ok]
+           ["the guessed account fails" ["test"] "test" (constantly false) :error]
+           ["a searched folder without the message stays distinguishable from a general error"
+            ["test"] "test" (constantly :not-found) :not-found]
+           ["without a guess, one account that moves it is enough" ["test1" "test2"] nil #(= % "test2") :ok]
+           ["without a guess, every account fails" ["test1" "test2"] nil #(= % "test3") :error]
+           ["every account searched without a match" ["test1" "test2"] nil (constantly :not-found) :not-found]
+           ["a failed account keeps the result generic although another reports :not-found"
+            ["test1" "test2"] nil #(if (= % "test1") :not-found false) :error]]]
+    (is (= expected (:result (app/move-email-to-category {} "test-cat" {:client (moving-client ids guess answer)})))
+        situation)))
 
 (deftest handle-incoming-email-analyzer-exception
   (let [analyzer (reify int/Analyzer (enrich-email [_ _] (throw (ex-info "test exception" {}))))
@@ -985,27 +928,18 @@
     (is (= 3 (count @progress)) "Progress is reported after every chunk")
     (is (= summary (last @progress)))))
 
-(deftest move-email-prefers-the-recorded-connection
-  (let [used (atom nil)
-        client (reify int/EmailClient
-                 (connections [_] {"masked" {:config {:id "masked"}} "real" {:config {:id "real"}}})
-                 (connection-id-for-email [_ _ _] "masked")
-                 (move-email-between-categories [_ connection-id _ _ _ _] (reset! used connection-id) true))
-        email {:header {:message-id "m-1"} :metadata {:category "old" :connection-id "real"}}
-        test-result (app/move-email-to-category email "new" {:client client})]
-    (is (= :ok (:result test-result)))
-    (is (= "real" @used) "The account recorded with the e-mail wins over the recipient-address guess")))
-
-(deftest move-email-falls-back-to-guessing-when-the-recorded-connection-is-gone
-  (let [used (atom nil)
-        client (reify int/EmailClient
-                 (connections [_] {"masked" {:config {:id "masked"}}})
-                 (connection-id-for-email [_ _ _] "masked")
-                 (move-email-between-categories [_ connection-id _ _ _ _] (reset! used connection-id) true))
-        email {:header {:message-id "m-1"} :metadata {:category "old" :connection-id "deleted-account"}}
-        test-result (app/move-email-to-category email "new" {:client client})]
-    (is (= :ok (:result test-result)))
-    (is (= "masked" @used) "A recorded account that is no longer active is ignored")))
+(deftest moving-an-e-mail-tries-its-recorded-account-first
+  (doseq [[situation ids guess answer recorded expected-tries]
+          [["the account recorded with the e-mail wins over the recipient-address guess"
+            ["masked" "real"] "masked" (constantly true) "real" ["real"]]
+           ["a recorded account that is no longer active is ignored"
+            ["masked"] "masked" (constantly true) "deleted-account" ["masked"]]
+           ["the other accounts are tried when the recorded one lacks the message"
+            ["a" "b"] nil #(if (= "b" %) true :not-found) "a" ["a" "b"]]]]
+    (let [tried (atom [])
+          email {:header {:message-id "m-1"} :metadata {:category "old" :connection-id recorded}}]
+      (is (= :ok (:result (app/move-email-to-category email "new" {:client (moving-client ids guess answer tried)}))) situation)
+      (is (= expected-tries @tried) situation))))
 
 (deftest incoming-email-records-the-connection-it-arrived-on
   (let [saved (atom [])
@@ -1107,19 +1041,6 @@
     (app/read-emails-from-folder {} "INBOX" {:on-complete #(deliver summary %)} {:client client :db db})
     (await-summary summary)
     (is (= [["INBOX" nil "id-2"]] @deletes) "Only the message with a recorded failure triggers a DELETE")))
-
-(deftest move-email-falls-back-to-other-connections-when-the-recorded-one-lacks-the-message
-  (let [tried (atom [])
-        client (reify int/EmailClient
-                 (connections [_] {"a" {:config {:id "a"}} "b" {:config {:id "b"}}})
-                 (connection-id-for-email [_ _ _] nil)
-                 (move-email-between-categories [_ connection-id _ _ _ _]
-                   (swap! tried conj connection-id)
-                   (if (= "b" connection-id) true :not-found)))
-        email {:header {:message-id "m-1"} :metadata {:category "old" :connection-id "a"}}
-        result (app/move-email-to-category email "new" {:client client})]
-    (is (= :ok (:result result)))
-    (is (= ["a" "b"] @tried) "The recorded account is tried first, the other one afterwards")))
 
 (deftest skipped-emails-are-classified-by-where-they-were-stored-from
   (let [summary (promise)
