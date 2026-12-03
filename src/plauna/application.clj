@@ -928,18 +928,26 @@
   {:archive-days (clean-retention-days archive-days)
    :archive-folder (clean-archive-folder archive-folder)})
 
+(defn- cleaned-category-values
+  "The destination folder, color, flag color, retention days and holding settings of a category form,
+   cleaned as update-category! describes, in the order save-category and update-category take them."
+  [destination-folder color {:keys [flag-color retention-days] :as options}]
+  [(when-not (str/blank? destination-folder) (str/trim destination-folder))
+   (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days) (clean-archive options)])
+
+(defn- create-category-folders!
+  "Make sure the folder of the category exists on every active connection."
+  [client category-name]
+  (doseq [connection-data (vals (int/connections client))]
+    (int/create-category-directories! client connection-data [category-name])))
+
 (defn create-new-category!
   "options: {:flag-color :retention-days :archive-days :archive-folder}, all optional and validated (see
    update-category!)."
   ([context category destination-folder color] (create-new-category! context category destination-folder color {}))
-  ([context category destination-folder color {:keys [flag-color retention-days] :as options}]
-   (let [db (:db context)
-         client (:client context)
-         cleaned (when-not (str/blank? destination-folder) (str/trim destination-folder))]
-     (int/save-category db category cleaned (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days)
-                        (clean-archive options))
-     (doseq [connection-data (vals (int/connections client))]
-       (int/create-category-directories! client connection-data [category])))))
+  ([{:keys [db client]} category destination-folder color options]
+   (apply int/save-category db category (cleaned-category-values destination-folder color options))
+   (create-category-folders! client category)))
 
 (defn update-category!
   "Persist the destination folder, display color, flag color, retention and holding folder of a
@@ -950,14 +958,9 @@
    or invalid archive folder means default-archive-folder). Existing emails are neither moved nor
    flagged. options ({:flag-color :retention-days :archive-days :archive-folder}) is required: the form
    always submits them, and a missing value would silently erase the setting."
-  [context id category-name destination-folder color {:keys [flag-color retention-days] :as options}]
-  (let [db (:db context)
-        client (:client context)
-        cleaned (when-not (str/blank? destination-folder) (str/trim destination-folder))]
-    (int/update-category db id cleaned (clean-color color) (flags/valid-color flag-color) (clean-retention-days retention-days)
-                         (clean-archive options))
-    (doseq [connection-data (vals (int/connections client))]
-      (int/create-category-directories! client connection-data [category-name]))))
+  [{:keys [db client]} id category-name destination-folder color options]
+  (apply int/update-category db id (cleaned-category-values destination-folder color options))
+  (create-category-folders! client category-name))
 
 (defn move-email-to-category
   "Prefer the account recorded with the e-mail's metadata (see incoming-email-workflow). Without it,
@@ -1081,20 +1084,20 @@
           (when (and relocate? (instance? Folder folder))
             (relocate-known-email! context message-id state connection-id (.getFullName ^Folder folder)))
           {:status :skipped})
-      (if (some? assigned-category)
-        (let [language-result (int/detect-language analyzer (:email email-message))
-              enriched-email (core-email/construct-enriched-email (:email email-message) {:language (:code language-result) :language-confidence (:confidence language-result)} {:category assigned-category :category-id assigned-category-id :category-confidence 1} connection-id)]
-          (int/save-email db enriched-email)
-          (t/log! :debug ["Email with subject:" (-> email-message :email :header :subject) "was successfully saved to the database"])
-          {:status :processed :move (move-message move? folder connection-id email-message assigned-category context)})
-        (let [enriched-email (cond-> (int/enrich-email analyzer (:email email-message))
+      (let [email (:email email-message)
+            subject (-> email :header :subject)
+            enriched-email (if (some? assigned-category)
+                             (let [language-result (int/detect-language analyzer email)]
+                               (core-email/construct-enriched-email email {:language (:code language-result) :language-confidence (:confidence language-result)}
+                                                                    {:category assigned-category :category-id assigned-category-id :category-confidence 1} connection-id))
+                             (cond-> (int/enrich-email analyzer email)
                                ;; Remember the account the e-mail arrived on, so a later move needs no guessing.
-                               (some? connection-id) (assoc-in [:metadata :connection-id] connection-id))
-              category (:category (:metadata enriched-email))]
-          (t/log! :debug ["Email with subject:" (-> email-message :email :header :subject) "was categorized as" category])
-          (int/save-email db enriched-email)
-          (t/log! :debug ["Email with subject:" (-> email-message :email :header :subject) "was successfully saved to the database"])
-          {:status :processed :move (move-message move? folder connection-id email-message category context)})))))
+                               (some? connection-id) (assoc-in [:metadata :connection-id] connection-id)))
+            category (-> enriched-email :metadata :category)]
+        (t/log! :debug ["Email with subject:" subject "was categorized as" category])
+        (int/save-email db enriched-email)
+        (t/log! :debug ["Email with subject:" subject "was successfully saved to the database"])
+        {:status :processed :move (move-message move? folder connection-id email-message category context)}))))
 
 (defn- category-flag-colors
   "{category-id flag-color} of every category with a valid flag color."
@@ -1362,31 +1365,31 @@
    chunk; the final summary {:total :uncategorized :moved :in-place :not-found :failed} (merged into
    base-summary) is returned."
   [{:keys [db client]} connection-id message-ids base-summary progress-fn]
-  (let [chunks (partition-all batch-move-chunk-size message-ids)
-        summary (atom (merge {:total 0 :uncategorized 0 :moved 0 :in-place 0 :not-found 0 :failed 0} base-summary))]
-    (doseq [chunk chunks
-            :let [emails (int/fetch-emails db {:entity :enriched-email :strict true :with-bodies false}
-                                           {:where [:in :headers.message-id (vec chunk)]})
-                  categorized (filter #(some? (-> % :metadata :category)) emails)
-                  moves (mapv (fn [email] {:message-id (-> email :header :message-id) :category (-> email :metadata :category)}) categorized)
-                  results (if (seq moves)
-                            (try (int/move-emails-by-id client connection-id moves)
-                                 (catch Exception e
-                                   (t/log! {:level :error :error e} ["Moving a chunk of e-mails on connection" connection-id "failed"])
-                                   (repeat (count moves) false)))
-                            [])]]
-      (swap! summary (fn [current]
-                       (reduce (fn [acc result]
-                                 (update acc (cond (true? result) :moved
-                                                   (= :in-place result) :in-place
-                                                   (= :not-found result) :not-found
-                                                   :else :failed) inc))
-                               (-> current
-                                   (update :total + (count moves))
-                                   (update :uncategorized + (- (count emails) (count categorized))))
-                               results)))
-      (progress-fn @summary))
-    @summary))
+  (reduce
+    (fn [summary chunk]
+      (let [emails (int/fetch-emails db {:entity :enriched-email :strict true :with-bodies false}
+                                     {:where [:in :headers.message-id (vec chunk)]})
+            categorized (filter #(some? (-> % :metadata :category)) emails)
+            moves (mapv (fn [email] {:message-id (-> email :header :message-id) :category (-> email :metadata :category)}) categorized)
+            results (if (seq moves)
+                      (try (int/move-emails-by-id client connection-id moves)
+                           (catch Exception e
+                             (t/log! {:level :error :error e} ["Moving a chunk of e-mails on connection" connection-id "failed"])
+                             (repeat (count moves) false)))
+                      [])
+            summary (reduce (fn [acc result]
+                              (update acc (cond (true? result) :moved
+                                                (= :in-place result) :in-place
+                                                (= :not-found result) :not-found
+                                                :else :failed) inc))
+                            (-> summary
+                                (update :total + (count moves))
+                                (update :uncategorized + (- (count emails) (count categorized))))
+                            results)]
+        (progress-fn summary)
+        summary))
+    (merge {:total 0 :uncategorized 0 :moved 0 :in-place 0 :not-found 0 :failed 0} base-summary)
+    (partition-all batch-move-chunk-size message-ids)))
 
 (defn move-parse-batch-emails!
   "Move the categorized e-mails of one parse batch into their category folders: the fix for a batch
