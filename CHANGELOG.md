@@ -35,6 +35,16 @@ All notable changes to this project will be documented in this file.
   `categories.archive_days`, `categories.archive_folder`, `metadata.archived_at` and
   `metadata.archived_folder` (migration V28 for SQLite, V27 for MariaDB).
 
+### 🔄 Changes
+
+- The e-mail list's date range uses the browser's own date fields ("From" and "Until") instead of the
+  flatpickr calendar, which is no longer shipped.
+- A dropped IMAP connection is repaired by the periodic health check (every 60 seconds by default),
+  which also catches up on the mail missed meanwhile; the extra listener that reconnected a few
+  seconds after a drop is removed.
+- Toasts appear on every page, also on those that showed none before (login settings, new account,
+  statistics, database).
+
 ### 🐛 Bug Fixes
 
 - The accounts list no longer passes the stored IMAP passwords into its page template (they were never
