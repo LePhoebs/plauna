@@ -101,11 +101,10 @@
 
  :list.search "Text der E-Mails durchsuchen"
  :list.search-help "Alle Wörter müssen vorkommen. Wortanfänge und Phrasen in Anführungszeichen funktionieren. Den Betreff filterst du mit dem Spaltenfilter „Betreff“."
- :list.all-dates "Alle Daten"
  :list.date-range "Zeitraum"
  :list.clear-dates "Zeitraum entfernen"
- :list.date-from "Ab {0}"
- :list.date-until "Bis {0}"
+ :list.date-from "Ab"
+ :list.date-until "Bis"
  :list.filter "Filter"
  :list.apply "Anwenden"
  :list.reset "Zurücksetzen"

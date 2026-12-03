@@ -1,5 +1,5 @@
 // The e-mail list (emails.html): each row's category dropdown, the bulk bar for ticked e-mails, the
-// views above the list and the date range. The column filters are in email-filters.js.
+// views above the list and the date fields. The column filters are in email-filters.js.
 (function () {
   var GREEN = '#16a34a', AMBER = '#d97706', RED = '#dc2626';
   var text = plaunaTexts(document.getElementById('list-texts'));
@@ -194,7 +194,7 @@
     update();
   })();
 
-  // ── Views and date range ──────────────────────────────────────────────────────────────────────
+  // ── Views and date fields ──────────────────────────────────────────────────────────────────────
 
   // The views above the list ("All", "Uncategorized" ...) set the metadata filter and apply it.
   document.querySelectorAll('[data-view]').forEach(function (button) {
@@ -204,39 +204,9 @@
     });
   });
 
-  // A single flatpickr calendar drives the two hidden date-from/date-to fields that #page-form
-  // actually submits.
-  (function () {
-    var fromInput = document.getElementById('date-from-input');
-    var toInput = document.getElementById('date-to-input');
-    var rangeInput = document.getElementById('date-range-input');
-    var clearButton = document.getElementById('date-range-clear');
-    if (typeof flatpickr === 'undefined') {
-      // The picker script failed to load: fall back to the hidden bounds as plain native date
-      // inputs so the filter stays usable (and an active range clearable) without it.
-      rangeInput.style.display = 'none';
-      clearButton.style.display = 'none';
-      fromInput.type = 'date';
-      toInput.type = 'date';
-      fromInput.className = toInput.className = 'input';
-      return;
-    }
-    // Range mode cannot represent a one-sided bound: a single defaultDate renders as the range
-    // START and the next click extends from it, so a "to"-only filter would display - and then
-    // submit - as a "from" date. Preselect only complete ranges; describe one-sided bounds as text.
-    var completeRange = (fromInput.value && toInput.value) ? [fromInput.value, toInput.value] : [];
-    var picker = flatpickr(rangeInput, {
-      mode: 'range',
-      dateFormat: 'Y-m-d',
-      defaultDate: completeRange,
-      onChange: function (selectedDates) {
-        fromInput.value = selectedDates[0] ? flatpickr.formatDate(selectedDates[0], 'Y-m-d') : '';
-        toInput.value = selectedDates[1] ? flatpickr.formatDate(selectedDates[1], 'Y-m-d') : '';
-      }
-    });
-    if (fromInput.value && !toInput.value) { rangeInput.value = text('dateFrom', fromInput.value); }
-    if (!fromInput.value && toInput.value) { rangeInput.value = text('dateUntil', toInput.value); }
-    // clear() fires onChange with no dates, which already blanks both hidden fields.
-    clearButton.addEventListener('click', function () { picker.clear(); });
-  })();
+  // The ✕ next to the two date fields empties both; Apply then searches without a date range.
+  document.getElementById('date-range-clear').addEventListener('click', function () {
+    document.getElementById('date-from-input').value = '';
+    document.getElementById('date-to-input').value = '';
+  });
 })();

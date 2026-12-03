@@ -101,11 +101,10 @@
 
  :list.search "Search the text of the e-mails"
  :list.search-help "All words are required. Word prefixes and quoted phrases work. The subject is filtered with the Subject column filter."
- :list.all-dates "All dates"
  :list.date-range "Date range"
  :list.clear-dates "Clear the date range"
- :list.date-from "From {0}"
- :list.date-until "Until {0}"
+ :list.date-from "From"
+ :list.date-until "Until"
  :list.filter "Filter"
  :list.apply "Apply"
  :list.reset "Reset"

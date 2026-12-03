@@ -1,10 +1,6 @@
 {% extends "base.html" %}
 
 {% block head-extra %}
-<!-- Vendored locally (resources/public): Plauna is self-hosted and must not depend on a CDN
-     for a core control — without flatpickr the date filter would be unusable offline. -->
-<link rel="stylesheet" href="/css/flatpickr.min.css">
-<script src="/js/flatpickr.min.js"></script>
 <script src="/js/email-filters.js" defer></script>
 <script src="/js/emails.js" defer></script>
 {% endblock %}
@@ -20,9 +16,7 @@
      data-unchanged="{% t list.unchanged "{0}" %}"
      data-missing="{% t list.missing "{0}" %}"
      data-failed="{% t list.failed "{0}" %}"
-     data-missing-confirm="{% t list.missing-confirm "{0}" "{1}" %}"
-     data-date-from="{% t list.date-from "{0}" %}"
-     data-date-until="{% t list.date-until "{0}" %}"></div>
+     data-missing-confirm="{% t list.missing-confirm "{0}" "{1}" %}"></div>
 
 <form action="/emails" method="get" id="page-form" class="flex flex-col gap-3 mb-3">
   <input type="hidden" name="page" value="1" /> <!-- whenever the filter is used, we want to go back to page 1 -->
@@ -32,8 +26,6 @@
   <input type="hidden" name="suggest-by" value="{{page.suggest-by}}" />
   <input type="hidden" name="suggest-min" value="{{page.suggest-min}}" />
   <input type="hidden" name="filter" id="metadata-filter-input" value="{{page.filter}}" autocomplete="off" />
-  <input type="hidden" name="date-from" id="date-from-input" value="{{page.date-from}}" autocomplete="off" />
-  <input type="hidden" name="date-to" id="date-to-input" value="{{page.date-to}}" autocomplete="off" />
   {% include "emails-column-filter-fields.html" %}
 
   <div class="flex flex-wrap items-center gap-2">
@@ -42,8 +34,10 @@
       <svg class="size-4 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
       <input type="search" name="search-text" id="body-search-input" value="{{page.search-text}}" autocomplete="off" placeholder="{% t list.search %}" aria-label="{% t list.search %}" />
     </label>
-    <div class="flex items-center">
-      <input type="text" id="date-range-input" class="input input-sm w-44" placeholder="{% t list.all-dates %}" aria-label="{% t list.date-range %}" autocomplete="off" readonly />
+    <div class="flex items-center gap-1" role="group" aria-label="{% t list.date-range %}">
+      <input type="date" name="date-from" id="date-from-input" value="{{page.date-from}}" class="input input-sm w-36" aria-label="{% t list.date-from %}" title="{% t list.date-from %}" autocomplete="off" />
+      <span class="text-base-content/60" aria-hidden="true">–</span>
+      <input type="date" name="date-to" id="date-to-input" value="{{page.date-to}}" class="input input-sm w-36" aria-label="{% t list.date-until %}" title="{% t list.date-until %}" autocomplete="off" />
       <button type="button" id="date-range-clear" class="btn btn-ghost btn-sm btn-square" title="{% t list.clear-dates %}" aria-label="{% t list.clear-dates %}">✕</button>
     </div>
     <button type="button" id="filter-toggle" class="btn btn-sm" aria-controls="email-table" aria-pressed="{% if page.show-column-filters? %}true{% else %}false{% endif %}">
