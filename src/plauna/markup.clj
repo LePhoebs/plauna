@@ -23,41 +23,10 @@
   (selmer.parser/cache-off!))
 
 (defonce shell-provider
-  ;; What the page shell (sidebar, phone bar) shows on every page besides the page itself: the
-  ;; categories with their counts, for example. The server installs a provider that reads the
-  ;; database; without one (tests) the shell shows no categories.
+  ;; What the page shell (sidebar, phone bar, toasts) shows on every page besides the page itself: the
+  ;; categories with their counts and the pending toasts (:messages). The server installs a provider
+  ;; that reads the database and takes the toasts; without one (tests) the shell shows neither.
   (atom (constantly {})))
-
-(defn- shell-context []
-  (try (@shell-provider)
-       (catch Exception e
-         (t/log! {:level :warn :error e} "Could not load the sidebar data; the page is shown without it.")
-         {})))
-
-(defn- render
-  "render-file wrapper that injects the shell data - the inactive connections, the sidebar's
-   categories, the interface language - into every authenticated page."
-  [template ctx]
-  (let [disconnected (seq (client/disconnected-connections))
-        context (merge {:disconnected disconnected
-                        :disconnected-count (count disconnected)
-                        :disconnected-text (str/join ", " (map #(str (:user %) "@" (:host %)) disconnected))
-                        :lang (name i18n/*lang*)
-                        :ui-language (preferences/ui-language)}
-                       (shell-context)
-                       ctx)]
-    ;; The phone bar shows Accounts, Statistics and System under "More".
-    (render-file template (assoc context :more-active? (contains? #{:accounts :statistics :system} (:active-nav context))))))
-
-(defn page
-  "Render a page template inside the shell (see render) - for pages assembled outside this namespace."
-  [template ctx]
-  (render template ctx))
-
-(defn timestamp->date [timestamp]
-  (if (nil? timestamp)
-    nil
-    (LocalDateTime/ofInstant (Instant/ofEpochSecond timestamp) (preferences/zone-id))))
 
 (def ^:private toast-icons
   {:alert "M10 .5a9.5 9.5 0 1 0 9.5 9.5A9.51 9.51 0 0 0 10 .5Zm3.707 11.793a1 1 0 1 1-1.414 1.414L10 11.414l-2.293 2.293a1 1 0 0 1-1.414-1.414L8.586 10 6.293 7.707a1 1 0 0 1 1.414-1.414L10 8.586l2.293-2.293a1 1 0 0 1 1.414 1.414L11.414 10l2.293 2.293Z"
@@ -77,20 +46,46 @@
              :id (str "toast-" (hash message)))
       message)))
 
-(defn administration
-  ([data] (render "admin.html" {:active-nav :system :data data}))
-  ([data messages] (render "admin.html" {:messages (mapv type->toast-role messages) :active-nav :system :data data})))
+(defn- shell-context []
+  (try (@shell-provider)
+       (catch Exception e
+         (t/log! {:level :warn :error e} "Could not load the sidebar data; the page is shown without it.")
+         {})))
+
+(defn- render
+  "render-file wrapper that injects the shell data - the inactive connections, the sidebar's
+   categories, the pending toasts, the interface language - into every authenticated page."
+  [template ctx]
+  (let [disconnected (seq (client/disconnected-connections))
+        context (-> (merge {:disconnected disconnected
+                            :disconnected-count (count disconnected)
+                            :disconnected-text (str/join ", " (map #(str (:user %) "@" (:host %)) disconnected))
+                            :lang (name i18n/*lang*)
+                            :ui-language (preferences/ui-language)}
+                           (shell-context)
+                           ctx)
+                    (update :messages #(some->> % seq (mapv type->toast-role))))]
+    ;; The phone bar shows Accounts, Statistics and System under "More".
+    (render-file template (assoc context :more-active? (contains? #{:accounts :statistics :system} (:active-nav context))))))
+
+(defn page
+  "Render a page template inside the shell (see render) - for pages assembled outside this namespace."
+  [template ctx]
+  (render template ctx))
+
+(defn timestamp->date [timestamp]
+  (if (nil? timestamp)
+    nil
+    (LocalDateTime/ofInstant (Instant/ofEpochSecond timestamp) (preferences/zone-id))))
+
+(defn administration [data] (render "admin.html" {:active-nav :system :data data}))
 
 (defn login-page [data]
   (render-file "login.html" (assoc data :lang (name i18n/*lang*))))
 
 (defn password-page [data] (render "admin-password.html" (conj {:active-nav :system} data)))
 
-(defn mtls-page
-  ([data] (render "admin-mtls.html" (assoc data :active-nav :system)))
-  ([data messages]
-   (render "admin-mtls.html"
-           (assoc data :active-nav :system :messages (mapv type->toast-role messages)))))
+(defn mtls-page [data] (render "admin-mtls.html" (assoc data :active-nav :system)))
 
 (defn concat-string [contact]
   (if (nil? (:name contact))
@@ -192,17 +187,14 @@
                                 (str (Math/round (* 100.0 (double confidence))) " %"))))))
 
 (defn list-emails
-  ([emails page-info options]
-   (list-emails emails page-info options []))
-  ([emails page-info options messages]
-   (render "emails.html"
-           (merge {:emails (map list-row emails) :page page-info :active-nav :emails
-                   :messages (mapv type->toast-role messages)
-                   :column-texts {:from {:label (i18n/t :list.column-from) :search (i18n/t :list.search-senders) :truncated (i18n/t :list.truncated-from)}
-                                  :subject {:label (i18n/t :list.column-subject) :search (i18n/t :list.search-subjects) :truncated (i18n/t :list.truncated-subject)}
-                                  :to {:label (i18n/t :list.column-to) :search (i18n/t :list.search-recipients) :truncated (i18n/t :list.truncated-to)}
-                                  :category {:label (i18n/t :list.column-category)}}}
-                  options))))
+  [emails page-info options]
+  (render "emails.html"
+          (merge {:emails (map list-row emails) :page page-info :active-nav :emails
+                  :column-texts {:from {:label (i18n/t :list.column-from) :search (i18n/t :list.search-senders) :truncated (i18n/t :list.truncated-from)}
+                                 :subject {:label (i18n/t :list.column-subject) :search (i18n/t :list.search-subjects) :truncated (i18n/t :list.truncated-subject)}
+                                 :to {:label (i18n/t :list.column-to) :search (i18n/t :list.search-recipients) :truncated (i18n/t :list.truncated-to)}
+                                 :category {:label (i18n/t :list.column-category)}}}
+                 options)))
 
 (defn list-email-contents
   "category-scores: the model's most likely categories of the e-mail ([{:id :name :color
@@ -211,10 +203,7 @@
    (list-email-contents email-data categories nil))
   ([email-data categories category-scores]
    (render "email.html" {:email (update-in email-data [:header :date] timestamp->date) :categories categories
-                         :category-scores category-scores :active-nav :emails}))
-  ([email-data categories category-scores messages]
-   (render "email.html" {:email (update-in email-data [:header :date] timestamp->date) :categories categories
-                         :category-scores category-scores :active-nav :emails :messages (mapv type->toast-role messages)})))
+                         :category-scores category-scores :active-nav :emails})))
 
 (def ^:private vega-lite-schema "https://vega.github.io/schema/vega-lite/v6.json")
 (def ^:private chart-color "#8c0327")
@@ -325,13 +314,10 @@
     (assoc category :flag_hex (:hex flag) :flag_label (:label flag)
            :archive_folder_name (app/archive-folder-of category))))
 
-(defn categories-page
-  ([categories] (categories-page categories nil))
-  ([categories messages]
-   (render "admin-categories.html" (cond-> {:categories (mapv with-flag-hex categories)
-                                            :flag-colors (flag-colors)
-                                            :active-nav :categories}
-                                     (some? messages) (assoc :messages (mapv type->toast-role messages))))))
+(defn categories-page [categories]
+  (render "admin-categories.html" {:categories (mapv with-flag-hex categories)
+                                   :flag-colors (flag-colors)
+                                   :active-nav :categories}))
 
 (defn- percent [confidence]
   (when (number? confidence) (str (Math/round (* 100.0 (double confidence))) " %")))
@@ -347,28 +333,22 @@
                               emails)))))
 
 (defn category-page
-  "A category's own page (see plauna.server/category-page for data). messages: pending toasts."
-  ([data] (category-page data nil))
-  ([data messages]
-   (render "category.html" (-> data
-                              (cond-> (seq messages) (assoc :messages (mapv type->toast-role messages)))
-                              (update :tab #(or % "suggestions"))
-                              (update :emails #(mapv list-row %))
-                              (update :groups #(mapv suggestion-group %))
-                              (as-> page (assoc page :group-count (count (:groups page))))
-                              (assoc :active-nav :categories :active-category (get-in data [:category :id]))))))
+  "A category's own page (see plauna.server/category-page for data)."
+  [data]
+  (render "category.html" (-> data
+                             (update :tab #(or % "suggestions"))
+                             (update :emails #(mapv list-row %))
+                             (update :groups #(mapv suggestion-group %))
+                             (as-> page (assoc page :group-count (count (:groups page))))
+                             (assoc :active-nav :categories :active-category (get-in data [:category :id])))))
 
 (defn model-page
-  "The Model area: training, languages, thresholds, model type and scoring. messages: pending toasts."
-  ([data] (model-page data nil))
-  ([data messages]
-   (render "model.html" (cond-> (assoc data :active-nav :model)
-                          (seq messages) (assoc :messages (mapv type->toast-role messages))))))
+  "The Model area: training, languages, thresholds, model type and scoring."
+  [data]
+  (render "model.html" (assoc data :active-nav :model)))
 
-(defn connections-list
-  ([connections] (render "admin-connections.html" {:configs connections :active-nav :accounts}))
-  ([connections messages] (render "admin-connections.html" {:configs connections :active-nav :accounts :messages (mapv type->toast-role messages)})))
-
+(defn connections-list [connections]
+  (render "admin-connections.html" {:configs connections :active-nav :accounts}))
 
 (defn- format-timestamp [epoch-seconds]
   (some-> epoch-seconds timestamp->date str (str/replace "T" " ") (subs 0 16)))
@@ -388,25 +368,20 @@
                  :parse-batches (mapv format-parse-batch (:parse-batches config))
                  :parse-failures (mapv format-parse-failure-group (:parse-failures config))}))
 
-(defn connection
-  ([config folders categories] (render "admin-connection.html" (connection-context config folders categories)))
-  ([config folders messages categories] (render "admin-connection.html" (assoc (connection-context config folders categories) :messages (mapv type->toast-role messages)))))
+(defn connection [config folders categories]
+  (render "admin-connection.html" (connection-context config folders categories)))
 
 (defn training-progress-page
   "The live progress view of a model training run; back is the same-origin path to return to."
   [back]
   (render "training-progress.html" {:active-nav :model :back back}))
 
-(defn preferences-page
-  ([data] (preferences-page data nil))
-  ([data messages]
-   (let [log-levels {:log-level-options [{:key :error :name "Error"}
-                                         {:key :info :name "Info"}
-                                         {:key :debug :name "Debug"}]
-                     :active-nav :system}]
-     (render "admin-preferences.html"
-             (cond-> (conj data log-levels)
-               (seq messages) (assoc :messages (mapv type->toast-role messages)))))))
+(defn preferences-page [data]
+  (render "admin-preferences.html" (assoc data
+                                          :log-level-options [{:key :error :name "Error"}
+                                                              {:key :info :name "Info"}
+                                                              {:key :debug :name "Debug"}]
+                                          :active-nav :system)))
 
 (defn new-connection [providers]
   (render "admin-new-connection.html" {:auth-providers providers :active-nav :accounts}))

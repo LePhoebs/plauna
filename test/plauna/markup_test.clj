@@ -529,13 +529,17 @@
       (is (re-find #"data-view=\"model-assigned\" aria-pressed=\"true\"" html) "The active view is marked")
       (is (not (str/includes? html "updateLanguage(")) "The language column moved to the detail page"))))
 
-(deftest new-pages-show-pending-messages
-  ;; result-with-messages passes pending toasts as an extra argument; a page without that arity
-  ;; failed with an ArityException whenever a message was waiting.
-  (with-redefs [client/disconnected-connections (fn [] [])]
-    (let [message {:type :success :key :category.saved}]
-      (is (str/includes? (markup/model-page {:model-scores {}} [message]) "The category was saved."))
-      (is (str/includes? (markup/category-page {:category {:id 1 :name "X"} :tab "emails" :emails []} [message]) "The category was saved.")))))
+(deftest every-page-shows-the-pending-toasts-of-the-shell
+  (let [message {:type :success :key :category.saved}]
+    (with-redefs [client/disconnected-connections (fn [] [])
+                  markup/shell-provider (atom (fn [] {:messages [message]}))]
+      (is (str/includes? (markup/model-page {:model-scores {}}) "The category was saved."))
+      (is (str/includes? (markup/category-page {:category {:id 1 :name "X"} :tab "emails" :emails []}) "The category was saved."))
+      (is (str/includes? (markup/new-connection []) "The category was saved.")
+          "Also a page that never got toasts before"))
+    (with-redefs [client/disconnected-connections (fn [] [])]
+      (is (not (str/includes? (markup/model-page {:model-scores {}}) "toast toast-end"))
+          "Without pending toasts there is no toast area"))))
 
 (deftest account-update-sends-the-account-form-not-the-first-form-of-the-page
   ;; The sidebar's language switch is the first form of every page since the new shell.

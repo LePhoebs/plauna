@@ -1121,11 +1121,22 @@
                 app/recent-category-emails (fn [_ _ _] [])
                 app/suggestion-counts (fn [& _] {"sender" 0 "domain" 0 "model" 0})
                 server/model-scores-summary (fn [] {})
-                plauna.client/disconnected-connections (fn [] [])]
+                plauna.client/disconnected-connections (fn [] [])
+                markup/shell-provider (atom (fn [] {:messages [{:type :success :content "Saved it."}]}))]
     (doseq [tab ["suggestions" "emails" "settings"]]
-      (let [html (server/category-page {} {:id 1 :name "Temporary"} {:tab tab} [{:type :success :content "Saved it."}])]
+      (let [html (server/category-page {} {:id 1 :name "Temporary"} {:tab tab})]
         (is (str/includes? html "Temporary") tab)
         (is (str/includes? html "Saved it.") tab)))))
+
+(deftest the-shell-takes-the-pending-toasts-after-the-sidebar-categories
+  (server/take-messages!)
+  (server/add-to-messages {:type :info :content "one"})
+  (with-redefs [db/categories-with-counts (fn [] (throw (ex-info "database down" {})))]
+    (is (thrown? Exception (#'server/shell-data)))
+    (is (= 1 (count @server/global-messages)) "A failed category query leaves the toasts for the next page"))
+  (with-redefs [db/categories-with-counts (constantly [{:id 1 :name "Bills"}])]
+    (is (= {:nav-categories [{:id 1 :name "Bills"}] :messages [{:type :info :content "one"}]} (#'server/shell-data)))
+    (is (empty? @server/global-messages) "A page takes them")))
 
 (deftest server-messages-keep-english-content-and-show-in-the-page-language
   (let [message (server/message :alert :msg.unknown-category)]

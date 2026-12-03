@@ -70,7 +70,7 @@
   [type k & args]
   {:type type :key k :args (vec args) :content (binding [i18n/*lang* :en] (i18n/t k args))})
 
-(defn add-to-messages [message] (swap! global-messages (fn [messages] (conj messages message))))
+(defn add-to-messages [message] (swap! global-messages conj message))
 
 (defn take-messages!
   "Atomically remove and return the pending toasts. A read followed by a separate reset would lose a
@@ -215,9 +215,9 @@
 (defn redirect-request
   ([request]
    {:status 303 :headers {"Location" (safe-redirect-path (get-in request [:params :redirect-url]) (:uri request))}})
-  ([request messages]
-   (swap! global-messages (fn [m] (conj m messages)))
-   {:status 303 :headers {"Location" (safe-redirect-path (get-in request [:params :redirect-url]) (:uri request))}}))
+  ([request message]
+   (add-to-messages message)
+   (redirect-request request)))
 
 (defn not-found-response [text] {:status 404 :headers html-headers :body (str "Not found: " text)})
 
@@ -724,8 +724,7 @@
   "A category's page with the tabs suggestions (default), emails and settings. params: :tab, and for
    the suggestions :by (sender, domain or model; default sender) and :min (the model's minimum
    percentage)."
-  ([context category params] (category-page context category params nil))
-  ([context category params messages]
+  [context category params]
   (let [id (:id category)
         tab (get category-tabs (:tab params) "suggestions")
         flag (first (filter #(= (:flag_color category) (:id %)) (markup/flag-colors)))
@@ -752,8 +751,7 @@
                 :capped? (> (long selected-count) (count candidates))
                 :shown-count (count candidates)
                 :review-url (str "/emails?size=50&suggest-category=" id "&suggest-by=" method "&suggest-min=" min-percent)
-                :model-scores (model-scores-summary))))
-     messages))))
+                :model-scores (model-scores-summary)))))))
 
 (defn scoring-status
   "The e-mail list's JSON view of the current (or last) scoring run."
@@ -1794,12 +1792,6 @@
           ;; dialog: the category stays unchanged and the field receives its existing amber signal.
           (text-response 200 "saved-not-moved"))))))
 
-(defmacro result-with-messages [markup-call messages-var]
-  `(let [messages# (first (swap-vals! ~messages-var (constantly [])))]
-     (if (seq messages#)
-       (~@markup-call messages#)
-       ~markup-call)))
-
 (defn make-routes [context]
   (comp/routes
 
@@ -1939,13 +1931,9 @@
                     :session (authenticate-session (:session request)))))))
 
    (comp/GET "/admin/mtls" request
-     (let [messages (take-messages!)
-           state    (assoc (auth/mtls-admin-state)
-                           :current-certificate (auth/mtls-admin-certificate-state request))]
-       (success-html-with-body
-        (if (seq messages)
-          (markup/mtls-page state messages)
-          (markup/mtls-page state)))))
+     (success-html-with-body
+      (markup/mtls-page (assoc (auth/mtls-admin-state)
+                               :current-certificate (auth/mtls-admin-certificate-state request)))))
 
    (comp/POST "/admin/mtls" request
      ;; The password is checked first, under the login brake; a correct password followed by another
@@ -1968,7 +1956,7 @@
                      :headers {"Location" (if (db/any-emails?) "/emails" "/admin")}})
 
    (comp/GET "/admin" {}
-     (success-html-with-body (result-with-messages (markup/administration {:repl (get-status-repl-server)}) global-messages)))
+     (success-html-with-body (markup/administration {:repl (get-status-repl-server)})))
 
    (comp/POST "/emails/parse" request
      (let [upload (get-in request [:params :filename])
@@ -1984,14 +1972,14 @@
            categories (->> (db/get-categories)
                            (map #(assoc % :email_count (get counts (:id %) 0)))
                            (sort-by #(st/lower-case (str (:name %)))))]
-       (success-html-with-body (result-with-messages (markup/categories-page categories) global-messages))))
+       (success-html-with-body (markup/categories-page categories))))
 
    ;; The category overview moved out of the administration (docs/redesign.org).
    (comp/GET "/admin/categories" {} (redirect "/categories" 301))
 
    (comp/GET "/categories/:id" {route-params :route-params params :params}
      (if-let [category (some-> (:id route-params) parse-long db/category-by-id)]
-       (success-html-with-body (result-with-messages (category-page context category params) global-messages))
+       (success-html-with-body (category-page context category params))
        {:status 404 :headers html-headers :body "<p>This category does not exist.</p><p><a href=\"/categories\">Categories</a></p>"}))
 
    ;; The category page's suggestion counts of the methods that are not selected (loaded after the page).
@@ -2003,20 +1991,18 @@
        (json-response 404 {})))
 
    (comp/GET "/model" {}
-     (success-html-with-body (result-with-messages (markup/model-page (model-page-data)) global-messages)))
+     (success-html-with-body (markup/model-page (model-page-data))))
 
    ;; The languages moved to the Model page (docs/redesign.org).
    (comp/GET "/admin/languages" {} (redirect "/model#languages" 301))
 
    (comp/GET "/admin/preferences" {}
      (success-html-with-body
-      (result-with-messages
-       (markup/preferences-page
-        {:log-level (p/log-level)
-         :client-health-check-interval (p/client-health-check-interval)
-         :category-folder-scan-interval (p/category-folder-scan-interval)
-         :time-zone (p/time-zone)})
-       global-messages)))
+      (markup/preferences-page
+       {:log-level (p/log-level)
+        :client-health-check-interval (p/client-health-check-interval)
+        :category-folder-scan-interval (p/category-folder-scan-interval)
+        :time-zone (p/time-zone)})))
 
    (comp/POST "/admin/preferences" request
      (let [prefs (dissoc (:params request) :redirect-url)
@@ -2224,7 +2210,7 @@
                      ;; Only for a batch that exists: the id comes from the URL, and a crafted one such as
                      ;; "../../admin/..." would turn the button into a POST to any route of Plauna.
                      (and (some? batch-id) (some? (db/parse-batch batch-id))) (assoc :batch-move-url (batch-move-url batch-id)))]
-       (success-html-with-body (result-with-messages (markup/list-emails (:data result) (:parameters result) options) global-messages))))
+       (success-html-with-body (markup/list-emails (:data result) (:parameters result) options))))
 
    ;; "Score e-mails now" (Model page, category suggestions): computes the model scores in the background.
    (comp/POST "/model/score" request
@@ -2289,7 +2275,7 @@
                                     (catch Exception e
                                       (t/log! {:level :warn :error e} ["Could not compute the category scores of" decoded-id])
                                       nil))]
-           (success-html-with-body (result-with-messages (markup/list-email-contents email-data categories category-scores) global-messages)))
+           (success-html-with-body (markup/list-email-contents email-data categories category-scores)))
          (not-found-response "This e-mail is not stored (any more)."))
        (bad-request-response "Invalid e-mail id.")))
 
@@ -2309,11 +2295,8 @@
      ;; As on the account page, a stored password never enters the template context.
      (let [connections (mapv (fn [conn] (-> (merge conn (client/monitor->map (get @client/connections (:id conn))))
                                             (dissoc :secret)))
-                             (db/get-connections))
-           messages (take-messages!)]
-       (success-html-with-body (if (seq messages)
-                                 (markup/connections-list connections messages)
-                                 (markup/connections-list connections)))))
+                             (db/get-connections))]
+       (success-html-with-body (markup/connections-list connections))))
 
    (comp/POST "/admin/connections" request
      (let [params (:params request)
@@ -2403,11 +2386,8 @@
    (comp/GET "/admin/connections/:id" [id]
      (let [conn-info (merge (connection-information id) (connection-parse-batches id) (connection-parse-failures id) (connection-folder-emails id))
            providers (without-provider-secrets (db/get-auth-providers))
-           categories (db/get-categories)
-           messages (take-messages!)]
-       (if (seq messages)
-         (success-html-with-body (markup/connection (assoc conn-info :auth-providers providers) (connection-folders conn-info) messages categories))
-         (success-html-with-body (markup/connection (assoc conn-info :auth-providers providers) (connection-folders conn-info) categories)))))
+           categories (db/get-categories)]
+       (success-html-with-body (markup/connection (assoc conn-info :auth-providers providers) (connection-folders conn-info) categories))))
 
    (comp/PUT "/admin/connections/:id" request
      (let [params (:params request)
@@ -2686,9 +2666,12 @@
       (handler request))))
 
 (defn- shell-data
-  "What the sidebar shows on every page."
+  "What the shell shows on every page: the sidebar's categories and the pending toasts. The toasts are
+   taken last, so a failed category query leaves them for the next page."
   []
-  {:nav-categories (db/categories-with-counts)})
+  (let [categories (db/categories-with-counts)]
+    {:nav-categories categories
+     :messages (take-messages!)}))
 
 (defn app [context]
   (reset! markup/shell-provider shell-data)
