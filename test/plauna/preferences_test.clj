@@ -54,9 +54,6 @@
       (fn []
         (spit path "{}")
         (java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. path)) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-r--r--"))
-        (plauna.settings/restrict-permissions!)
-        (t/is (= "rw-------" (permissions)) "An older file is restricted at startup")
-        (java.nio.file.Files/setPosixFilePermissions (.toPath (java.io.File. path)) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-r--r--"))
         (plauna.settings/save-settings! {:session-key "k"})
         (t/is (= "rw-------" (permissions)))
         (t/is (= {:session-key "k"} (cheshire.core/parse-string (slurp path) true)))

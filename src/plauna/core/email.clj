@@ -58,16 +58,14 @@
 
 (defn construct-body-part [body-part] (map->Body-Part body-part))
 
-(defn construct-participants [participant]
-  (let [args ((juxt :address :name :contact-key :type :message-id) participant)]
-    (if (keyword? (get args 3))
-      (apply ->Participant args)
-      (apply ->Participant (assoc args 3 (keyword (s/replace-first (get args 3) ":" "")))))))
+(defn construct-participants
+  "A Participant from a parsed or stored participant; the type becomes a keyword (:sender, :from, ...)."
+  [participant]
+  (map->Participant (update (select-keys participant [:address :name :contact-key :type :message-id]) :type keyword)))
 
 (defn construct-header [header] (map->Header header))
 
 (defn construct-email [raw-header raw-body raw-participants]
-  ;(sp/conform ::email-specs/body raw-body)
   (let [body-parts (map construct-body-part raw-body)
         participants (map construct-participants raw-participants)
         header (construct-header raw-header)]
@@ -84,11 +82,11 @@
                     (:participants email)
                     (->Metadata (-> email :header :message-id)
                                 (:language language-metadata)
-                                (get language-metadata :language-modified nil)
+                                (:language-modified language-metadata)
                                 (:language-confidence language-metadata)
                                 (:category category-metadata)
                                 (:category-id category-metadata)
-                                (get category-metadata :category-modified nil)
+                                (:category-modified category-metadata)
                                 (:category-confidence category-metadata)
                                 connection-id))))
 
@@ -143,25 +141,17 @@
   If the e-mail has no body, returns nil."
   [mime-type email]
   (let [body-parts (filter #(and (not (attachment? %)) (body-text-content? %)) (:body email))]
-    (cond (empty? (:body email)) ;; is this possible?
-          nil
-          (= 1 (count body-parts))
-          (first body-parts)
-          :else
-          (let [first-match (first (filter #(.equals ^String (:mime-type %) mime-type) body-parts))]
-            (if (some? first-match) first-match (first body-parts))))))
+    (or (first (filter #(= mime-type (:mime-type %)) body-parts))
+        (first body-parts))))
 
 (defrecord ImapConnection [host user secret folder security port debug check-ssl-certs])
 
-(def type-check-imap-connection
-  ;; These fields used to optional in the configuration. Now we need to make sure that they are set properly.
-  (comp (fn [connection] (update connection :check-ssl-certs #(or (nil? %) (= % true))))
-        (fn [connection] (update connection :debug (fn [x] (if (nil? x) false x))))
-        (fn [connection] (update connection :security (fn [x] (if (nil? x) "ssl" x))))))
-
-(defn construct-imap-connection-from-config-file [data-map]
-  (cond (and (some? (:host data-map))
-             (some? (:user data-map))
-             (some? (:secret data-map))
-             (some? (:folder data-map)))
-        (map->ImapConnection (type-check-imap-connection data-map))))
+(defn construct-imap-connection-from-config-file
+  "An ImapConnection from a configuration entry, or nil when it lacks the host, user, secret or folder.
+   Options it leaves out get their defaults: SSL, no debug output, certificates checked."
+  [data-map]
+  (when (every? #(some? (get data-map %)) [:host :user :secret :folder])
+    (map->ImapConnection (-> data-map
+                             (update :check-ssl-certs #(or (nil? %) (true? %)))
+                             (update :debug #(if (nil? %) false %))
+                             (update :security #(if (nil? %) "ssl" %))))))

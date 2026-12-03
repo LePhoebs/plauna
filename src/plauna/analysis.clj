@@ -12,7 +12,7 @@
             [plauna.files :as files]
             [plauna.interfaces :as int])
   (:import
-   (opennlp.tools.util.normalizer AggregateCharSequenceNormalizer NumberCharSequenceNormalizer ShrinkCharSequenceNormalizer CharSequenceNormalizer)
+   (opennlp.tools.util.normalizer NumberCharSequenceNormalizer ShrinkCharSequenceNormalizer)
    (opennlp.tools.util MarkableFileInputStreamFactory ObjectStream PlainTextByLineStream TrainingConfiguration TrainingParameters)
    (opennlp.tools.doccat DocumentSampleStream DocumentCategorizerME DocumentCategorizerEventStream DoccatFactory DoccatModel)
    (opennlp.tools.ml EventTrainer TrainerFactory)
@@ -21,41 +21,31 @@
    (opennlp.tools.ml.naivebayes NaiveBayesTrainer)
    (opennlp.tools.monitoring TrainingProgressMonitor)
    (java.util HashMap Locale)
-   (java.util.regex Pattern)
    (java.io File OutputStream)))
 
 (set! *warn-on-reflection* true)
 
-(def BracketsNormalizer (reify CharSequenceNormalizer
-                          (normalize [_ text] ((comp st/trim #(st/replace % #"\( \)" "")) text))))
+(def ^:private url-pattern #"https?://[-_.?&~%;+=/#0-9A-Za-z]+")
+(def ^:private mail-address-pattern #"(mailto:)?(?<![-+_.0-9A-Za-z])[-+_.0-9A-Za-z]+@[-0-9A-Za-z]+[-.0-9A-Za-z]+")
+(def ^:private empty-brackets-pattern #"\( \)")
+(def ^:private non-printable-pattern #"\p{C}")
+(def ^:private non-word-pattern #"(?U)[^\s\w]")
+(def ^:private ^NumberCharSequenceNormalizer numbers (NumberCharSequenceNormalizer/getInstance))
+(def ^:private ^ShrinkCharSequenceNormalizer shrink (ShrinkCharSequenceNormalizer/getInstance))
 
-(def MailtoNormalizer (reify CharSequenceNormalizer
-                        (normalize [_ text] ((comp st/trim #(st/replace % #"(mailto:)?(?<![-+_.0-9A-Za-z])[-+_.0-9A-Za-z]+@[-0-9A-Za-z]+[-.0-9A-Za-z]+" "")) text))))
-
-(def BetterURLNormalizer (reify CharSequenceNormalizer
-                           (normalize [_ text] ((comp st/trim #(st/replace % #"https?://[-_.?&~%;+=/#0-9A-Za-z]+" "")) text))))
-
-(def NonCharNormalizer (reify CharSequenceNormalizer
-                         (normalize [_ text] (#(st/replace % (Pattern/compile "[^\\s\\w]" (bit-or Pattern/MULTILINE Pattern/UNICODE_CHARACTER_CLASS)) " ") text))))
-
-(def ExtraWhiteSpaceNormalizer (reify CharSequenceNormalizer
-                                 (normalize [_ text] (#(st/replace % (Pattern/compile "\\s{2,}" Pattern/MULTILINE) " ") text))))
-
-(def NonPrintableCharNormalizer (reify CharSequenceNormalizer
-                                  (normalize [_ text] (#(st/replace % (Pattern/compile "\\p{C}") " ") text))))
-
-(def ^CharSequenceNormalizer normalizer (new AggregateCharSequenceNormalizer
-                                             (into-array CharSequenceNormalizer
-                                                         [BetterURLNormalizer
-                                                          MailtoNormalizer
-                                                          (NumberCharSequenceNormalizer/getInstance)
-                                                          BracketsNormalizer
-                                                          NonPrintableCharNormalizer
-                                                          NonCharNormalizer
-                                                          (ShrinkCharSequenceNormalizer/getInstance)
-                                                          ExtraWhiteSpaceNormalizer])))
-
-(defn normalize [^String text] (.normalize normalizer text))
+(defn normalize
+  "The text reduced to its words, for language detection and features: URLs, e-mail addresses,
+   numbers, empty brackets, control characters and punctuation removed, repeated characters and
+   whitespace shrunk (OpenNLP's ShrinkCharSequenceNormalizer, which also trims)."
+  ^String [^String text]
+  (-> text
+      (st/replace url-pattern "") st/trim
+      (st/replace mail-address-pattern "") st/trim
+      (->> (.normalize numbers)) str
+      (st/replace empty-brackets-pattern "") st/trim
+      (st/replace non-printable-pattern " ")
+      (st/replace non-word-pattern " ")
+      (->> (.normalize shrink)) str))
 
 (def supported-categorization-models
   [{:id "naive-bayes" :name "Naive Bayes"}
@@ -122,21 +112,21 @@
   "Bound long messages so repeated boilerplate cannot overwhelm sender and subject evidence."
   500)
 
-(defn- normalized-words [text]
+(defn- words
+  "The lower-cased words of normalized text."
+  [text]
   (if (st/blank? text)
     []
     ;; (?U): split on every Unicode space (no-break space, narrow no-break space ...) exactly like
     ;; OpenNLP's WhitespaceTokenizer splits the training file. Splitting only on ASCII whitespace gave
     ;; prediction the token "hallo\u00a0welt" where training saw "hallo" and "welt".
-    (map st/lower-case
-         (remove st/blank? (st/split (normalize text) #"(?U)\s+")))))
+    (map st/lower-case (remove st/blank? (st/split text #"(?U)\s+")))))
 
 (defn- participant-addresses
-  "The distinct, lower-cased addresses of the e-mail's participants of one type (types: the keyword and
-   its stored string form)."
-  [email types]
+  "The distinct, lower-cased addresses of the e-mail's participants of one type."
+  [email type]
   (->> (:participants email)
-       (filter #(contains? types (:type %)))
+       (filter #(= type (:type %)))
        (keep :address)
        (map st/lower-case)
        ;; Every kind of space removed, not only trimmed: a feature must stay ONE token, and OpenNLP
@@ -153,17 +143,22 @@
 
 (defn body-text
   "The plain text of the e-mail's training body part (HTML tags and RTF markup removed), or nil without
-   a text part. The cleaning is the expensive step of feature extraction; callers that also need the text
-   for language detection pass it on instead of cleaning twice."
+   a text part."
   [email]
   (when-let [body-part (training-body-part email)]
     (tt/clean-text-content (:content body-part) (core-email/text-content-type body-part))))
 
+(defn normalized-body-text
+  "The normalized body text of the e-mail, or nil without a text part. Cleaning and normalizing are the
+   expensive steps: callers that need the text for both language detection and features pass it on."
+  [email]
+  (some-> (body-text email) normalize))
+
 (defn classification-feature-groups
   "Build the exact same namespaced features for training and prediction. Keeping sender address,
    domain, subject and body in separate namespaces prevents an identical word from being treated as
-   the same signal everywhere. cleaned-body is the result of body-text for this e-mail."
-  [email cleaned-body]
+   the same signal everywhere. normalized-body is the result of normalized-body-text for this e-mail."
+  [email normalized-body]
   (let [address-features (fn [prefix addresses]
                            (concat (map #(str prefix "-address:" %) addresses)
                                    (keep #(when-let [domain (sender-domain %)] (str prefix "-domain:" domain)) addresses)))
@@ -171,37 +166,16 @@
     ;; sender: the envelope sender - the Sender header, else From - as Plauna has always stored it.
     ;; from: the From address, stored since the sender was split in two. E-mails saved before that
     ;; simply lack the from features; what the model learned from the sender features still applies.
-    {:sender (concat (address-features "sender" (participant-addresses email #{:sender "sender" ":sender"}))
-                     (address-features "from" (participant-addresses email #{:from "from" ":from"})))
-     :subject (map #(str "subject:" %) (normalized-words subject))
-     :body (map #(str "body:" %) (take max-body-features (normalized-words cleaned-body)))}))
+    {:sender (concat (address-features "sender" (participant-addresses email :sender))
+                     (address-features "from" (participant-addresses email :from)))
+     :subject (map #(str "subject:" %) (words (some-> subject normalize)))
+     :body (map #(str "body:" %) (take max-body-features (words normalized-body)))}))
 
 (defn classification-tokens
-  ([email] (classification-tokens email (body-text email)))
-  ([email cleaned-body]
-   (let [{:keys [sender subject body]} (classification-feature-groups email cleaned-body)]
+  ([email] (classification-tokens email (normalized-body-text email)))
+  ([email normalized-body]
+   (let [{:keys [sender subject body]} (classification-feature-groups email normalized-body)]
      (vec (concat sender subject body)))))
-
-(defn legacy-classification-tokens
-  "Reproduce the pre-migration prediction input for a legacy train-<lang>.bin model. Those models do
-   not know the new feature namespaces and would otherwise see every token as unknown."
-  [email]
-  (let [body-part (training-body-part email)]
-    (if body-part
-      (let [content (tt/clean-text-content (:content body-part)
-                                           (core-email/text-content-type body-part))]
-        (if (st/blank? content)
-          []
-          (vec (remove st/blank? (st/split (normalize content) #" ")))))
-      [])))
-
-(defn classification-tokens-for-model
-  ([email language-code ^File model-file]
-   (classification-tokens-for-model email language-code model-file (body-text email)))
-  ([email language-code ^File model-file cleaned-body]
-   (if (= (.getName model-file) (str "train-" language-code ".bin"))
-     (legacy-classification-tokens email)
-     (classification-tokens email cleaned-body))))
 
 (def training-tokens-version
   "Bump whenever classification-feature-groups or the normalizers change: cached training_tokens rows
@@ -265,17 +239,13 @@
       (isTrainingFinished [_] @finished)
       (display [_ _] nil))))
 
-(declare label-format-property)
-
 (defn train-model
   "The equivalent of DocumentCategorizerME/train that also reports iteration progress: OpenNLP only
    accepts a progress monitor through TrainingConfiguration, which the convenience method does not
    expose, so the trainer is assembled here from the same parts."
   (^DoccatModel [^String language ^File file model progress-fn threads]
   (let [parameters (training-parameters model threads)
-        ;; Labels are category ids (format-training-lines): say so in the model, so they are never
-        ;; mistaken for names (see label-format-property).
-        manifest (doto (HashMap.) (.put label-format-property "ids"))
+        manifest (HashMap.)
         factory (DoccatFactory.)
         ^EventTrainer trainer (TrainerFactory/getEventTrainer parameters manifest
                                                               (TrainingConfiguration. (progress-monitor progress-fn) nil))
@@ -344,70 +314,23 @@
 (defn- model-stamp [^File model-file]
   [(.lastModified model-file) (.length model-file)])
 
-(def label-format-property
-  "Manifest property in which a model trained by Plauna records how its labels name categories. Its
-   value \"ids\" means category ids (see format-training-lines). Models trained before it was written
-   have none: their labels may be ids or - in older models - names, which digits alone cannot tell."
-  "plauna-label-format")
-
-(defn- named-with-algorithm?
-  "True for a model file named train-<language>-<algorithm>.bin. Plauna writes models under such names
-   only since 7 August 2026 (MaxEnt next to Naive Bayes), and its labels are category ids since
-   10 July 2026: a model with such a name has id labels for certain. Only the older
-   train-<language>.bin name can hold a model with category names as labels."
-  [^File model-file]
-  (let [file-name (.getName model-file)]
-    (boolean (some #(st/ends-with? file-name (str "-" (:id %) ".bin")) supported-categorization-models))))
-
-(defn- cached-model
-  "{:categorizer :label-format} of a model file, cached and reloaded when the file changed."
-  [^File model-file]
+(defn categorizer-for
+  "The (cached) categorizer for a model file, reloaded when the file changed."
+  ^DocumentCategorizerME [^File model-file]
   (let [path (.getAbsolutePath model-file)
         stamp (model-stamp model-file)
         cached (get @categorizer-cache path)]
     (if (and cached (= stamp (:stamp cached)))
-      cached
-      (let [model (DoccatModel. model-file)
-            entry {:stamp stamp
-                   :categorizer (DocumentCategorizerME. model)
-                   :label-format (when (or (= "ids" (.getManifestProperty model ^String label-format-property))
-                                           (named-with-algorithm? model-file))
-                                   :ids)}]
+      (:categorizer cached)
+      (let [categorizer (DocumentCategorizerME. (DoccatModel. model-file))]
         (t/log! :info ["Loaded categorization model" path])
-        (swap! categorizer-cache assoc path entry)
-        entry))))
-
-(defn categorizer-for
-  "The (cached) categorizer for a model file, reloaded when the file changed."
-  ^DocumentCategorizerME [^File model-file]
-  (:categorizer (cached-model model-file)))
+        (swap! categorizer-cache assoc path {:stamp stamp :categorizer categorizer})
+        categorizer))))
 
 (defn forget-cached-models!
   "Drop every cached model (tests and diagnostics; production relies on the file stamp)."
   []
   (reset! categorizer-cache {}))
-
-(defn categorize-tokens
-  "The most likely label of the model for the tokens, when its probability is above the categorization
-   threshold: {:name label :confidence p}, else {:name nil :confidence 0}. With usable-label?, only
-   labels it accepts compete - a label of a deleted category must not win and leave the e-mail
-   uncategorized while an existing category is above the threshold too."
-  ([tokens model-file] (categorize-tokens tokens model-file (constantly true)))
-  ([tokens ^File model-file usable-label?]
-   (if (and (.exists model-file) (seq tokens))
-     (let [doccat (categorizer-for model-file)
-           cat-results (.categorize doccat (into-array String tokens))
-           best (->> (range (.getNumberOfCategories doccat))
-                     (map (fn [i] {:name (.getCategory doccat (int i)) :confidence (aget ^doubles cat-results (int i))}))
-                     (filter #(usable-label? (:name %)))
-                     ;; The first of equally likely labels wins, as with getBestCategory.
-                     (reduce (fn [a b] (if (or (nil? a) (> (double (:confidence b)) (double (:confidence a)))) b a)) nil))]
-       (if (and (some? best) (> (double (:confidence best)) (double (p/categorization-threshold))))
-         ;; A confidence of exactly 1.0 marks a category the user chose (the list's "Model assigned"
-         ;; view relies on it); a very sure model can round to 1.0 as a double, so it stays just below.
-         (update best :confidence #(min (double %) model-confidence-cap))
-         {:name nil :confidence 0}))
-     {:name nil :confidence 0})))
 
 (defn category-scores-for-tokens
   "Every label of the model with its probability for the tokens, most likely first, as
@@ -419,9 +342,24 @@
           cat-results (.categorize doccat (into-array String tokens))]
       (->> (range (.getNumberOfCategories doccat))
            (map (fn [i] {:name (.getCategory doccat (int i)) :confidence (aget cat-results (int i))}))
+           ;; A stable sort: the first of equally likely labels wins, as with getBestCategory.
            (sort-by :confidence >)
            vec))
     []))
+
+(defn categorize-tokens
+  "The most likely label of the model for the tokens, when its probability is above the categorization
+   threshold: {:name label :confidence p}, else {:name nil :confidence 0}. With usable-label?, only
+   labels it accepts compete - a label of a deleted category must not win and leave the e-mail
+   uncategorized while an existing category is above the threshold too."
+  ([tokens model-file] (categorize-tokens tokens model-file (constantly true)))
+  ([tokens model-file usable-label?]
+   (let [best (first (filter #(usable-label? (:name %)) (category-scores-for-tokens tokens model-file)))]
+     (if (and (some? best) (> (double (:confidence best)) (double (p/categorization-threshold))))
+       ;; A confidence of exactly 1.0 marks a category the user chose (the list's "Model assigned"
+       ;; view relies on it); a very sure model can round to 1.0 as a double, so it stays just below.
+       (update best :confidence #(min (double %) model-confidence-cap))
+       {:name nil :confidence 0}))))
 
 (defn normalize-body-part [body-part]
   (when (some? body-part)
@@ -453,50 +391,35 @@
 (defn- categories-by-id []
   (cached-reference :categories-by-id #(into {} (map (juxt :id identity)) (db/get-categories))))
 
-(defn- categories-by-name []
-  (cached-reference :categories-by-name #(into {} (map (juxt :name identity)) (db/get-categories))))
+(defn- activated? [language-code]
+  (and (some? language-code) (some #(= language-code %) (activated-languages))))
 
-(defn model-label-format
-  "How the labels of a model name categories: :ids when the model says so in its manifest (every model
-   Plauna trains now, see label-format-property) or its file name proves it (see
-   named-with-algorithm?), nil when it is not known - an old train-<language>.bin, which the next
-   training replaces. nil without a model."
-  [^File model-file]
-  (when (.exists model-file)
-    (:label-format (cached-model model-file))))
+(defn- current-model-file ^File [language-code]
+  (files/model-file language-code (p/categorization-model)))
 
 (defn label->category
-  "Resolve a model label to its category row, or nil when it names no existing category. With the
-   model's label-format (see model-label-format) a label is ONLY an id or ONLY a name: guessing would
-   resolve the legacy name \"7\" to the category with id 7, or a deleted category's id to a category
-   that happens to be named like that number. Without a known format (an old model) only a label that
-   is no number resolves, as a name."
-  [label label-format]
-  (when (some? label)
-    (case label-format
-      :ids (some->> (parse-long (str label)) (get (categories-by-id)))
-      :names (get (categories-by-name) (str label))
-      ;; Unknown format (an old train-<language>.bin): a label that is a number may be an id or a name -
-      ;; and the category it meant may be deleted while the other reading still exists. Nothing tells
-      ;; them apart, so it stays unresolved (the e-mail uncategorized) until the next training writes
-      ;; a model whose format is known. Only a label that is no number is certainly a name.
-      (when-not (parse-long (str label))
-        (get (categories-by-name) (str label))))))
+  "The category row a model label (a category id, see format-training-lines) names, or nil when that
+   category does not exist (any more)."
+  [label]
+  (some->> label str parse-long (get (categories-by-id))))
+
+(defn- scores->categories
+  "f applied to each [category confidence] of the scores whose label names an existing category."
+  [scores f]
+  (into [] (keep (fn [{:keys [name confidence]}]
+                   (when-let [category (label->category name)]
+                     (f category confidence))))
+        scores))
 
 (defn category-for-email
-  "The model's category for the e-mail in the given language, or nil. cleaned-body is the result of
-   body-text for this e-mail, so the caller's language detection and the feature extraction
-   share one HTML cleaning pass."
-  [email language-code cleaned-body]
-  (when (and (some? email) (some? language-code))
-    (when (some #(= language-code %) (activated-languages))
-      (let [model-file (files/model-file language-code (p/categorization-model))
-            tokens (classification-tokens-for-model email language-code model-file cleaned-body)
-            label-format (model-label-format model-file)]
-        (assoc (categorize-tokens tokens model-file
-                                  ;; A database hiccup must not make every label unusable: then all compete, as before.
-                                  (fn [label] (try (some? (label->category label label-format)) (catch Exception _ true))))
-               :label-format label-format)))))
+  "The model's category for the e-mail in the given language as {:name label :confidence p}, or nil
+   when the language is not activated. normalized-body is the result of normalized-body-text for this
+   e-mail, so the caller's language detection and the feature extraction share the expensive part."
+  [email language-code normalized-body]
+  (when (and (some? email) (activated? language-code))
+    (categorize-tokens (classification-tokens email normalized-body) (current-model-file language-code)
+                       ;; A database hiccup must not make every label unusable: then all compete, as before.
+                       (fn [label] (try (some? (label->category label)) (catch Exception _ true))))))
 
 (defn category-scores-for-email
   "The model's probability for each existing category of the e-mail in the given language, most
@@ -504,54 +427,48 @@
    nil when there is no prediction: no or a non-activated language, or no model yet. Labels of
    deleted categories are left out."
   [email language-code]
-  (when (and (some? email) (some? language-code)
-             (some #(= language-code %) (activated-languages)))
-    (let [model-file (files/model-file language-code (p/categorization-model))]
-      (when (.exists ^File model-file)
-        (let [tokens (classification-tokens-for-model email language-code model-file (body-text email))
-              label-format (model-label-format model-file)]
-          (into []
-                (keep (fn [{:keys [name confidence]}]
-                        (when-let [category (label->category name label-format)]
-                          (assoc (select-keys category [:id :name :color]) :confidence confidence))))
-                (category-scores-for-tokens tokens model-file)))))))
+  (when (and (some? email) (activated? language-code))
+    (let [model-file (current-model-file language-code)]
+      (when (.exists model-file)
+        (scores->categories (category-scores-for-tokens (classification-tokens email) model-file)
+                            #(assoc (select-keys %1 [:id :name :color]) :confidence %2))))))
 
 (defn category-scores-for-tokens-text
   "The model's probability for each existing category, as [{:id :confidence}], for an e-mail of the
    given language whose classification features are tokens-text (see training-tokens-text, the form the
    training_tokens table caches). nil when there is no prediction: no or a non-activated language, no
-   model, or an old train-<language>.bin model, which expects other features than the cached ones."
+   model or no tokens."
   [tokens-text language-code]
-  (when (and (some? language-code) (not (st/blank? tokens-text))
-             (some #(= language-code %) (activated-languages)))
-    (let [model-file ^File (files/model-file language-code (p/categorization-model))]
-      (when (and (.exists model-file) (not= (.getName model-file) (str "train-" language-code ".bin")))
-        (let [label-format (model-label-format model-file)]
-          (into []
-                (keep (fn [{:keys [name confidence]}]
-                        (when-let [category (label->category name label-format)]
-                          {:id (:id category) :confidence confidence})))
-                (category-scores-for-tokens (st/split tokens-text #" ") model-file)))))))
+  (when (and (not (st/blank? tokens-text)) (activated? language-code))
+    (let [model-file (current-model-file language-code)]
+      (when (.exists model-file)
+        (scores->categories (category-scores-for-tokens (st/split tokens-text #" ") model-file)
+                            #(hash-map :id (:id %1) :confidence %2))))))
+
+(defn- normalized-body-or-nil
+  "normalized-body-text, or nil (logged) when the body cannot be read."
+  [email]
+  (try (normalized-body-text email)
+       (catch Exception e
+         (t/log! {:level :warn :error e} ["Could not extract the body text of" (-> email :header :message-id)])
+         nil)))
 
 (defn detect-language-and-categorize-email
   "Detect the language of an e-mail and, for an activated language with a model, its category. The
-   HTML body is cleaned once for both. A failure in either step yields an e-mail without that piece
-   of metadata instead of an exception: the e-mail itself must always reach the database."
+   body is cleaned and normalized once for both. A failure in either step yields an e-mail without
+   that piece of metadata instead of an exception: the e-mail itself must always reach the database."
   [email]
-  (let [cleaned-body (try (body-text email)
-                          (catch Exception e
-                            (t/log! {:level :warn :error e} ["Could not extract the body text of" (-> email :header :message-id)])
-                            nil))
+  (let [normalized-body (normalized-body-or-nil email)
         ;; No text at all leaves the language unknown (NULL), as before; text whose language cannot be
         ;; told is "n/a".
-        language-result (if cleaned-body (detect-language (normalize cleaned-body)) {:code nil :confidence nil})
-        category-result (try (category-for-email email (:code language-result) cleaned-body)
+        language-result (if normalized-body (detect-language normalized-body) {:code nil :confidence nil})
+        category-result (try (category-for-email email (:code language-result) normalized-body)
                              (catch Exception e
                                (t/log! {:level :warn :error e} ["Categorizing" (-> email :header :message-id) "failed; saving it without a category."])
                                nil))
         ;; Resolving the label reads the categories from the database: a failure there must not lose
         ;; the e-mail either.
-        category (try (label->category (:name category-result) (:label-format category-result))
+        category (try (label->category (:name category-result))
                       (catch Exception e
                         (t/log! {:level :warn :error e} ["Resolving the category of" (-> email :header :message-id) "failed; saving it without a category."])
                         nil))]
@@ -566,13 +483,9 @@
   "The detected language of an e-mail's training body part as {:code :confidence}: both nil without any
    text, \"n/a\" when the text's language cannot be told (also when the detector fails)."
   [email]
-  (let [training-content (try (normalize-body-part (core-email/body-part-for-mime-type "text/html" email))
-                              (catch Exception e
-                                (t/log! {:level :warn :error e} ["Could not extract the body text of" (-> email :header :message-id)])
-                                nil))]
-    (if training-content
-      (detect-language training-content)
-      {:code nil :confidence nil})))
+  (if-let [normalized-body (normalized-body-or-nil email)]
+    (detect-language normalized-body)
+    {:code nil :confidence nil}))
 
 (defn detect-language-event [event]
   (let [email (:payload event)

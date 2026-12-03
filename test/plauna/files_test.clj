@@ -13,20 +13,20 @@
   (let [temp-dir (.toFile (Files/createTempDirectory "plauna-model-test-" (make-array FileAttribute 0)))]
     (try
       (with-redefs [files/file-dir (fn [] (.getAbsolutePath temp-dir))]
-        (let [target (files/model-file "deu")]
+        (let [target (files/model-file "deu" "maxent")]
           (spit target "old model")
           (files/write-model-file-atomically!
-           "deu"
+           "deu" "maxent"
            (fn [os]
              (.write os (.getBytes "new model"))
              (is (= "old model" (slurp target))
                  "Readers keep seeing the complete old model while the replacement is written")))
           (is (= "new model" (slurp target))))
-        (let [target (files/model-file "eng")]
+        (let [target (files/model-file "eng" "naive-bayes")]
           (spit target "working model")
           (is (thrown-with-msg? Exception #"serialization failed"
                                 (files/write-model-file-atomically!
-                                 "eng"
+                                 "eng" "naive-bayes"
                                  (fn [os]
                                    (.write os (.getBytes "partial model"))
                                    (throw (ex-info "serialization failed" {}))))))
@@ -41,19 +41,10 @@
   (let [temp-dir (.toFile (Files/createTempDirectory "plauna-model-family-test-" (make-array FileAttribute 0)))]
     (try
       (with-redefs [files/file-dir (fn [] (.getAbsolutePath temp-dir))]
-        (let [legacy (files/model-file "deu")]
-          (spit legacy "legacy-naive-bayes")
-          (is (= (.getAbsolutePath legacy)
-                 (.getAbsolutePath (files/model-file "deu" "naive-bayes")))
-              "An existing pre-migration Naive Bayes model remains usable")
-          (files/write-model-file-atomically! "deu" "maxent"
-                                              #(.write % (.getBytes "maxent")))
-          (files/write-model-file-atomically! "deu" "naive-bayes"
-                                              #(.write % (.getBytes "new-naive-bayes")))
-          (is (= "maxent" (slurp (files/model-file "deu" "maxent"))))
-          (is (= "new-naive-bayes" (slurp (files/model-file "deu" "naive-bayes"))))
-          (is (= "legacy-naive-bayes" (slurp legacy))
-              "Training either family never overwrites the legacy fallback file")))
+        (files/write-model-file-atomically! "deu" "maxent" #(.write % (.getBytes "maxent")))
+        (files/write-model-file-atomically! "deu" "naive-bayes" #(.write % (.getBytes "naive-bayes")))
+        (is (= "maxent" (slurp (files/model-file "deu" "maxent"))))
+        (is (= "naive-bayes" (slurp (files/model-file "deu" "naive-bayes")))))
       (finally
         (doseq [file (reverse (file-seq temp-dir))]
           (io/delete-file file true))))))

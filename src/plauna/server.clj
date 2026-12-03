@@ -451,10 +451,9 @@
               (recur (-> emails last :header :message-id)))))))))
 
 (defn- category-label-name
-  "Human-readable name for a training label (a category id; legacy files may hold names)."
+  "Human-readable name for a training label (a category id)."
   [label]
-  ;; Written by this run, so always a category id.
-  (or (:name (analysis/label->category label :ids)) label))
+  (or (:name (analysis/label->category label)) label))
 
 (defn- single-outcome-note [{:keys [language samples labels]}]
   (str language ": all " samples " categorized e-mail(s) belong to one category (" (category-label-name (first labels))

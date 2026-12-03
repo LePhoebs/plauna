@@ -3,8 +3,8 @@
             [clojure.java.io :as io]
             [plauna.files :as files]
             [taoensso.telemere :as t])
-  (:import [java.nio.file AtomicMoveNotSupportedException Files LinkOption StandardCopyOption]
-           [java.nio.file.attribute FileAttribute PosixFilePermissions]
+  (:import [java.io OutputStream]
+           [java.nio.charset StandardCharsets]
            [java.time ZoneId]))
 
 (def ^:private settings-lock (Object.))
@@ -42,37 +42,12 @@
 
 (defn save-settings!
   "Write settings.json atomically. It holds the session-cookie key and the mTLS proxy secret, so it is
-   readable by its owner only: the temporary file is created that way (a POSIX temp file is), and the
-   move carries that over to settings.json."
+   readable by its owner only (see files/write-atomically!)."
   [m]
   (locking settings-lock
-    (let [path (settings-path)
-          target (.toAbsolutePath (.toPath (io/file path)))]
-      (io/make-parents path)
-      (let [source (Files/createTempFile (.getParent target) ".settings-" ".tmp" (make-array FileAttribute 0))]
-        (try
-          (spit (.toFile source) (json/generate-string m {:pretty true}))
-          (try
-            (Files/move source target
-                        (into-array StandardCopyOption
-                                    [StandardCopyOption/REPLACE_EXISTING
-                                     StandardCopyOption/ATOMIC_MOVE]))
-            (catch AtomicMoveNotSupportedException _
-              (Files/move source target
-                          (into-array StandardCopyOption [StandardCopyOption/REPLACE_EXISTING]))))
-          (finally (Files/deleteIfExists source)))))))
-
-(defn restrict-permissions!
-  "Make an existing settings.json readable by its owner only (written by an older version with the
-   default permissions). Best effort: nothing on a file system without POSIX permissions, and only a
-   warning when the file belongs to another user or is read-only - Plauna must start anyway."
-  []
-  (let [file (.toPath (io/file (settings-path)))]
-    (when (Files/exists file (make-array LinkOption 0))
-      (try (Files/setPosixFilePermissions file (PosixFilePermissions/fromString "rw-------"))
-           (catch UnsupportedOperationException _ nil)
-           (catch Exception e
-             (t/log! :warn ["Could not make" (str file) "readable by its owner only:" (.getMessage e)]))))))
+    (files/write-atomically! (settings-path)
+                             #(.write ^OutputStream % (.getBytes ^String (json/generate-string m {:pretty true})
+                                                                 StandardCharsets/UTF_8)))))
 
 (defn fetch-setting [k]
   (get (load-settings) (keyword (name k))))
@@ -122,15 +97,3 @@
           (let [k (random-session-key)]
             (save-settings! (assoc m :session-key k))
             k)))))
-
-(defn migrate-from-db-values!
-  "One-shot migration from DB preference strings to settings.json.
-   Coerces all raw values in memory first, then writes atomically in one shot.
-   Does nothing if settings.json already exists. Returns true when migration ran."
-  [raw-map]
-  (locking settings-lock
-    (when-not (.exists (io/file (settings-path)))
-      (let [coerced (into {} (for [[k v] raw-map :when (some? v)]
-                               [(keyword (name k)) (coerce k v)]))]
-        (save-settings! (merge defaults coerced))
-        true))))
