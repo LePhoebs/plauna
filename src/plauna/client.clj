@@ -909,16 +909,15 @@
   "[source-folder-name target-folder-name] for moving message-id into category target-name on the
    connection. The recorded folder is the source; without one the e-mail predates folder tracking and
    lives under the DEFAULT folder of source-name, never a (newer, possibly-changed) custom destination."
-  ([^ConnectionData connection-data message-id ^String source-name ^String target-name]
+  ([^ConnectionData connection-data recorded-folder ^String source-name ^String target-name]
    (let [^Store store (:store connection-data)
          monitored (-> connection-data :config :folder)]
-     (resolve-move-folders message-id source-name target-name
+     (resolve-move-folders recorded-folder source-name target-name
                            #(inbox-or-default-category-folder-name store % monitored)
                            #(inbox-or-category-folder-name store % monitored))))
-  ([message-id ^String source-name ^String target-name default-folder-of category-folder-of]
-   (let [recorded-folder (db/email-folder message-id)]
-     [(if (s/blank? recorded-folder) (default-folder-of source-name) recorded-folder)
-      (category-folder-of target-name)])))
+  ([recorded-folder ^String source-name ^String target-name default-folder-of category-folder-of]
+   [(if (s/blank? recorded-folder) (default-folder-of source-name) recorded-folder)
+    (category-folder-of target-name)]))
 
 (defn- record-in-place!
   "Nothing moves, but record the resolved location so a previously-unrecorded (legacy) e-mail gets a
@@ -940,7 +939,8 @@
   [^String id message-id ^String source-name ^String target-name _context]
   (let [^ConnectionData connection-data (connection-data-from-id id)]
     (if (and (some? connection-data) (connected? connection-data))
-      (let [[source-folder-name target-folder-name] (resolve-move-folders connection-data message-id source-name target-name)
+      (let [location (db/email-location message-id)
+            [source-folder-name target-folder-name] (resolve-move-folders connection-data (:folder location) source-name target-name)
             ;; Saving an e-mail without changing its category must not re-flag one the user unflagged
             ;; to keep it.
             flag (when (not= source-name target-name)
@@ -949,7 +949,7 @@
           ;; Nothing moves. An e-mail recorded on another account (offline, so this one is tried next)
           ;; is only recorded here when this account really holds it: recorded blindly, the clean-up
           ;; and the flags would look for it on an account without it, or act on another copy.
-          (let [recorded-account (:connection-id (db/email-location message-id))
+          (let [recorded-account (:connection-id location)
                 here? (if (or (nil? recorded-account) (= id recorded-account))
                         true
                         (email-in-folder? id target-folder-name message-id))]
@@ -993,43 +993,44 @@
                       ;; moved to a holding folder or the trash after this batch was selected stays there.
                       (db/with-email-category-lock message-id
                         (fn []
-                          (if (db/placed-by-clean-up? message-id)
-                            :in-place
-                            (try
-                              (let [[source-folder-name target-folder-name] (resolve-move-folders message-id category category default-folder-of category-folder-of)
-                                    flag (flag-color-of category)]
-                                (cond
-                                  ;; Already where it belongs: neither moved nor flagged. Its flag is the
-                                  ;; user's business by now - they may have taken it away to keep the e-mail.
-                                  ;; An e-mail recorded on another account is only recorded here when this
-                                  ;; account holds it (see move-messages-by-id-between-category-folders).
-                                  (same-folder-name? source-folder-name target-folder-name)
-                                  (let [recorded-account (:connection-id (db/email-location message-id))]
-                                    (cond
-                                      (and (some? recorded-account) (not= id recorded-account)
-                                           (empty? (find-by-message-id (folder-named target-folder-name) message-id)))
-                                      :not-found
+                          (let [location (db/email-location message-id)]
+                            (if (:placed? location)
+                              :in-place
+                              (try
+                                (let [[source-folder-name target-folder-name] (resolve-move-folders (:folder location) category category default-folder-of category-folder-of)
+                                      flag (flag-color-of category)]
+                                  (cond
+                                    ;; Already where it belongs: neither moved nor flagged. Its flag is the
+                                    ;; user's business by now - they may have taken it away to keep the e-mail.
+                                    ;; An e-mail recorded on another account is only recorded here when this
+                                    ;; account holds it (see move-messages-by-id-between-category-folders).
+                                    (same-folder-name? source-folder-name target-folder-name)
+                                    (let [recorded-account (:connection-id location)]
+                                      (cond
+                                        (and (some? recorded-account) (not= id recorded-account)
+                                             (empty? (find-by-message-id (folder-named target-folder-name) message-id)))
+                                        :not-found
 
-                                      (record-in-place! id message-id target-folder-name) :in-place
-                                      :else false))
+                                        (record-in-place! id message-id target-folder-name) :in-place
+                                        :else false))
 
-                                  (contains? @missing-folders source-folder-name)
-                                  :not-found
+                                    (contains? @missing-folders source-folder-name)
+                                    :not-found
 
-                                  (not (target-exists? target-folder-name))
-                                  false
+                                    (not (target-exists? target-folder-name))
+                                    false
 
-                                  :else
-                                  (move-message-between-open-folders! id (folder-named source-folder-name) (folder-named target-folder-name)
-                                                                      source-folder-name target-folder-name message-id flag)))
-                              ;; The recorded source folder was deleted in the mail client meanwhile.
-                              (catch FolderNotFoundException e
-                                (when-let [^Folder missing (.getFolder e)]
-                                  (vswap! missing-folders conj (.getFullName missing)))
-                                :not-found)
-                              (catch Exception e
-                                (t/log! {:level :error :error e} ["Moving" message-id "failed"])
-                                false))))))
+                                    :else
+                                    (move-message-between-open-folders! id (folder-named source-folder-name) (folder-named target-folder-name)
+                                                                        source-folder-name target-folder-name message-id flag)))
+                                ;; The recorded source folder was deleted in the mail client meanwhile.
+                                (catch FolderNotFoundException e
+                                  (when-let [^Folder missing (.getFolder e)]
+                                    (vswap! missing-folders conj (.getFullName missing)))
+                                  :not-found)
+                                (catch Exception e
+                                  (t/log! {:level :error :error e} ["Moving" message-id "failed"])
+                                  false)))))))
                     moves))))))))
 
 (def trash-folder-names
@@ -1826,8 +1827,7 @@
    then each account's monitored folder and INBOX. Uses a dedicated bulk-read connection so the IDLE
    monitor is left undisturbed."
   [message-id]
-  (let [recorded (db/email-folder message-id)
-        recorded-connection (db/email-connection-id message-id)
+  (let [{recorded :folder recorded-connection :connection-id} (db/email-location message-id)
         candidate-folders (fn [^ConnectionData cd]
                             (distinct (remove s/blank? [recorded (-> cd :config :folder) "INBOX"])))
         ;; Look in the account the e-mail is known to belong to before trying the others.

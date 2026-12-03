@@ -559,20 +559,16 @@
                                        :set    {:connection-id connection-id}
                                        :where  [:= :message-id message-id]}))))
 
-(defn email-connection-id
-  "Return the recorded IMAP account id for a message, or nil if none was recorded."
-  [message-id]
-  (:connection_id (jdbc/execute-one! (ds) (honey/format {:select [:connection-id]
-                                                         :from   :metadata
-                                                         :where  [:= :message-id message-id]}) builder-function)))
-
 (defn email-location
-  "Where a stored e-mail is known to live: {:folder ... :connection-id ...}, or nil when unknown."
+  "Where a stored e-mail is known to live, in one query: {:folder :connection-id :placed?}, or nil when
+   it has no metadata. :placed? is true when the clean-up moved it to a holding folder or the trash and
+   it still has the category it had then (a category change clears both marks)."
   [message-id]
-  (let [row (jdbc/execute-one! (ds) (honey/format {:select [:folder :connection-id]
+  (let [row (jdbc/execute-one! (ds) (honey/format {:select [:folder :connection-id :archived-at :expired-at]
                                                    :from   :metadata
                                                    :where  [:= :message-id message-id]}) builder-function-kebab)]
-    (when row {:folder (:folder row) :connection-id (:connection-id row)})))
+    (when row {:folder (:folder row) :connection-id (:connection-id row)
+               :placed? (or (some? (:archived-at row)) (some? (:expired-at row)))})))
 
 (defn email-category-state
   "What Plauna knows about a stored e-mail's category and location: {:category-id :category-confidence
@@ -630,13 +626,6 @@
                                            :group-by [:folder]
                                            :order-by [[:folder :asc]]})
                        builder-function-kebab)))
-
-(defn email-folder
-  "Return the recorded IMAP folder for a message, or nil if none was recorded."
-  [message-id]
-  (:folder (jdbc/execute-one! (ds) (honey/format {:select [:folder]
-                                                  :from   :metadata
-                                                  :where  [:= :message-id message-id]}) builder-function)))
 
 (defn- epoch-seconds [] (quot (System/currentTimeMillis) 1000))
 
@@ -1037,16 +1026,6 @@
                                                 :where [:and [:= :message-id message-id]
                                                         [:<> :archived-at nil]
                                                         [:= :expired-at nil]]})
-                            builder-function-kebab)))
-
-(defn placed-by-clean-up?
-  "Whether the clean-up moved the stored e-mail to a holding folder or the trash and it still has the
-   category it had then."
-  [message-id]
-  (some? (jdbc/execute-one! (ds) (honey/format {:select [:message-id]
-                                                :from :metadata
-                                                :where [:and [:= :message-id message-id]
-                                                        [:or [:<> :archived-at nil] [:<> :expired-at nil]]]})
                             builder-function-kebab)))
 
 (defn categorized-email-locations

@@ -6,10 +6,7 @@
             [clojure.tools.reader.edn :as edn]
             [plauna.files :as files]
             [taoensso.telemere :as t])
-  (:import [java.io FileOutputStream]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file CopyOption Files StandardCopyOption]
-           [java.nio.file.attribute FileAttribute]))
+  (:import [java.nio.charset StandardCharsets]))
 
 (def ^:private config-filename "db-config.edn")
 (def ^:private config-lock (Object.))
@@ -58,17 +55,8 @@
      :ssl-mode (or (env-str "PLAUNA_DB_SSL_MODE") (:ssl-mode cfg))}))
 
 (defn- write-config! [cfg]
-  (let [file (io/file (config-file-path))
-        path (.toAbsolutePath (.toPath file))]
-    (io/make-parents file)
-    (let [temp (Files/createTempFile (.getParent path) ".db-config-" ".tmp" (make-array FileAttribute 0))]
-      (try
-        (with-open [out (FileOutputStream. (.toFile temp))]
-          (.write out (.getBytes (pr-str cfg) StandardCharsets/UTF_8))
-          (.sync (.getFD out)))
-        (Files/move temp path (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING
-                                                     StandardCopyOption/ATOMIC_MOVE]))
-        (finally (Files/deleteIfExists temp))))))
+  (files/write-atomically! (config-file-path)
+                           (fn [^java.io.OutputStream out] (.write out (.getBytes (pr-str cfg) StandardCharsets/UTF_8)))))
 
 (defn save-config!
   "Persist the MariaDB configuration; it takes effect at the next start."

@@ -71,8 +71,8 @@
   (db/save-headers [{:mime-type "text/plain" :subject "f" :message-id "folder-rt" :date 0 :in-reply-to nil}])
   (db/update-metadata-category "folder-rt" nil 1.0)
   (db/update-email-folder "folder-rt" "Archive/Projects")
-  (is (= "Archive/Projects" (db/email-folder "folder-rt")) "Recorded folder is persisted and read back through metadata.folder")
-  (is (nil? (db/email-folder "no-such-message")) "Unknown message has no recorded folder"))
+  (is (= "Archive/Projects" (:folder (db/email-location "folder-rt"))) "Recorded folder is persisted and read back through metadata.folder")
+  (is (nil? (:folder (db/email-location "no-such-message"))) "Unknown message has no recorded folder"))
 
 (deftest distinct-subjects-excludes-duplicates-and-blanks
   (db/save-headers [{:mime-type "text/plain" :subject "Unique Subject A" :message-id "subj-1" :date 0 :in-reply-to nil}
@@ -206,16 +206,16 @@
   (db/save-headers [{:mime-type "text/plain" :subject "conn" :message-id "conn-rt" :date 0 :in-reply-to nil}])
   (db/update-metadata-batch [{:message-id "conn-rt" :language "eng" :language-confidence 0.9 :category-id nil :category-confidence 0 :connection-id "conn-1"}])
   (is (= "conn-1" (:connection-id (db/fetch-metadata "conn-rt"))))
-  (is (= "conn-1" (db/email-connection-id "conn-rt")))
+  (is (= "conn-1" (:connection-id (db/email-location "conn-rt"))))
   ;; A later save that does not know the account (mbox import, re-enrichment) must not blank it.
   (db/update-metadata-batch [{:message-id "conn-rt" :language "deu" :language-confidence 0.8 :category-id nil :category-confidence 0 :connection-id nil}])
   (let [metadata (db/fetch-metadata "conn-rt")]
     (is (= "deu" (:language metadata)) "Other columns are still updated")
     (is (= "conn-1" (:connection-id metadata)) "A NULL never overwrites a known account"))
   (db/update-email-connection "conn-rt" "conn-2")
-  (is (= "conn-2" (db/email-connection-id "conn-rt")))
+  (is (= "conn-2" (:connection-id (db/email-location "conn-rt"))))
   (is (= "conn-2" (:connection-id (first (db/fetch-metadata-for ["conn-rt"])))) "The batch fetch exposes the account too")
-  (is (nil? (db/email-connection-id "no-such-message"))))
+  (is (nil? (db/email-location "no-such-message"))))
 
 (deftest parse-failures-are-recorded-updated-and-resolved
   (db/record-parse-failure! {:connection-id "conn-f" :folder "INBOX" :uid 501 :message-number 7 :message-id nil :subject "first" :error "Failed to load IMAP envelope"})
@@ -297,7 +297,7 @@
     (db/update-email-folder "loc-1" "Old")
     (db/update-email-folder "loc-2" "Old")
     (db/update-email-folder "loc-3" "Archive")
-    (is (= {:folder "Old" :connection-id "conn-loc"} (db/email-location "loc-1")))
+    (is (= {:folder "Old" :connection-id "conn-loc" :placed? false} (db/email-location "loc-1")))
     (is (nil? (db/email-location "no-such")))
     (is (= [{:folder "Archive" :categorized 1 :uncategorized 0} {:folder "Old" :categorized 1 :uncategorized 1}]
            (db/folder-email-counts "conn-loc")))
@@ -430,7 +430,7 @@
     (is (= #{"ret-old" "ret-new"} (set (map :message-id (db/categorized-email-locations cat)))))
     (db/mark-email-expired! "ret-old" "Trash")
     (is (= [] (db/expired-emails cat 500)) "A trashed e-mail is not trashed again")
-    (is (= "Trash" (db/email-folder "ret-old")))
+    (is (= "Trash" (:folder (db/email-location "ret-old"))))
     (is (= #{"ret-new"} (set (map :message-id (db/categorized-email-locations cat)))))))
 
 (deftest categories-keep-their-flag-color-and-retention
@@ -487,7 +487,7 @@
     (is (= ["arc-old"] (map :message-id (db/expired-emails cat 500 false))) "Without one the category's days count")
     (db/mark-email-archived! "arc-old" "Temporary")
     (is (= [] (db/archive-due-emails cat 500)) "An e-mail is moved to the holding folder once")
-    (is (= "Temporary" (db/email-folder "arc-old")))
+    (is (= "Temporary" (:folder (db/email-location "arc-old"))))
     (is (= [] (db/expired-emails cat 500 true)) "Its days start anew with the move")
     (let [[expired] (db/expired-emails cat (+ now 10) true)]
       (is (= "arc-old" (:message-id expired)))
@@ -518,12 +518,12 @@
     (is (not (db/still-archive-due? {:message-id "arc-new" :category-id cat :cutoff now
                                      :connection-id "conn-arc" :folder "Categories/Archive-cat"}))
         "Archive days lengthened while the run goes on")
-    (is (db/placed-by-clean-up? "arc-old"))
-    (is (not (db/placed-by-clean-up? "arc-new")))
+    (is (:placed? (db/email-location "arc-old")))
+    (is (not (:placed? (db/email-location "arc-new"))))
     (is (db/held? "arc-old"))
     (db/mark-email-expired! "arc-old" "Trash")
     (is (not (db/held? "arc-old")) "In the trash it is no longer held")
-    (is (db/placed-by-clean-up? "arc-old"))))
+    (is (:placed? (db/email-location "arc-old")))))
 
 (deftest a-new-category-takes-an-e-mail-out-of-the-holding-state
   (let [cat (ensure-category "archive-from")

@@ -161,7 +161,7 @@
             (doseq [kept [kept-inline kept-details]]
               (is (= #{} (flags-of config "INBOX" kept)))
               (is (nil? (flags-of config "Trash" kept)))
-              (is (= "INBOX" (db/email-folder kept)))
+              (is (= "INBOX" (:folder (db/email-location kept))))
               (is (nil? (:category-id (db/email-category-state kept)))))
             (is (= #{} (flags-of config "Trash" expired))))))
       (finally
@@ -214,14 +214,13 @@
           (.create (.getFolder store "Work") Folder/HOLDS_MESSAGES)
           (.appendMessages (.getFolder store "Work") (into-array Message [(message "<placed@x>")])))
         (with-redefs [client/connection-data-from-id (fn [_] {:config config :store nil})
-                      db/placed-by-clean-up? (constantly false)
                       client/connected? (constantly true)
                       client/category-flag-color (constantly nil)
                       client/inbox-or-category-folder-name (fn [_ category _] (if (= "work" category) "Work" "Other"))
                       client/inbox-or-default-category-folder-name (fn [_ category _] (if (= "work" category) "Work" "Other"))
-                      db/email-folder (fn [message-id] (if (#{"<placed@x>" "<elsewhere@x>"} message-id) "Work" "Deleted"))
                       ;; Both recorded on another account: in place here only where this account holds it.
-                      db/email-location (fn [_] {:folder "Work" :connection-id "other-account"})
+                      db/email-location (fn [message-id] {:folder (if (#{"<placed@x>" "<elsewhere@x>"} message-id) "Work" "Deleted")
+                                                          :connection-id "other-account" :placed? false})
                       db/update-email-folder (fn [& _] [{:next.jdbc/update-count 1}])
                       db/update-email-connection (fn [& _] nil)]
           (is (= [:in-place :not-found :not-found :not-found]
@@ -386,8 +385,7 @@
             (is (contains? (message-ids-in config "Temporary") "<held@x>") "Nothing is moved"))
 
           (testing "a batch move leaves an e-mail the clean-up placed meanwhile where it is"
-            (with-redefs [db/placed-by-clean-up? (fn [message-id] (= "<held@x>" message-id))
-                          db/email-folder (constantly "Temporary")]
+            (with-redefs [db/email-location (fn [message-id] {:folder "Temporary" :placed? (= "<held@x>" message-id)})]
               (is (= [:in-place] (client/move-emails-by-id! "conn-flags" [{:message-id "<held@x>" :category "temp"}]))))
             (is (contains? (message-ids-in config "Temporary") "<held@x>")))
 

@@ -186,7 +186,6 @@
   (let [recorded (atom nil)]
     (with-redefs [client/connected? (fn [_] true)
                   client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                  db/email-folder (fn [_] nil)
                   db/update-email-folder (fn [message-id folder] (reset! recorded [message-id folder]) [{:next.jdbc/update-count 1}])
                   db/update-email-connection (fn [_ _] nil)
                   db/email-location (fn [_] nil)
@@ -200,7 +199,6 @@
 (deftest move-emails-same-custom-folder-leaves-in-place
   (with-redefs [client/connected? (fn [_] true)
                 client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/email-folder (fn [_] nil)
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
                 db/update-email-connection (fn [_ _] nil)
                 db/email-location (fn [_] nil)
@@ -216,7 +214,6 @@
 (deftest move-emails-unrecorded-uses-default-category-folder-as-source
   (with-redefs [client/connected? (fn [_] true)
                 client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/email-folder (fn [_] nil)
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
                 db/update-email-connection (fn [_ _] nil)
                 db/email-location (fn [_] nil)
@@ -230,10 +227,9 @@
 (deftest move-emails-uses-recorded-folder-as-source
   (with-redefs [client/connected? (fn [_] true)
                 client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/email-folder (fn [_] "Recorded/Folder")
                 db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
                 db/update-email-connection (fn [_ _] nil)
-                db/email-location (fn [_] nil)
+                db/email-location (fn [_] {:folder "Recorded/Folder"})
                 ;; category-derived resolution would give a *different* source ("Derived/Work").
                 client/inbox-or-category-folder-name (fn [_ folder-name _] (if (= folder-name "projects") "Recorded/Folder" "Derived/Work"))]
     (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {}))))
@@ -255,7 +251,7 @@
                   client/move-message-on-dedicated-store! (fn [& args]
                                                             (reset! move-call args)
                                                             true)
-                  db/email-folder (fn [_] "INBOX")
+                  db/email-location (fn [_] {:folder "INBOX"})
                   db/update-email-folder (fn [& _]
                                            (throw (ex-info "The dedicated move owns the folder update" {})))]
       (is (true? (client/move-messages-by-id-between-category-folders
@@ -576,7 +572,6 @@
 (deftest leaving-an-unstored-e-mail-in-place-is-not-a-success
   (with-redefs [client/connected? (fn [_] true)
                 client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/email-folder (fn [_] nil)
                 client/inbox-or-default-category-folder-name (fn [_ _ _] "INBOX")
                 client/inbox-or-category-folder-name (fn [_ _ _] "INBOX")
                 client/category-flag-color (constantly nil)

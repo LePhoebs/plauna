@@ -132,14 +132,12 @@
   (events/create-event :discarded-email {:reason reason} nil original-event))
 
 (defn- parse-or-discard
-  "[original-event parsed-email-or-nil]; a parse failure is logged and yields nil instead of killing
-   the pipeline's item."
-  [[original-event payload]]
-  [original-event
-   (try (parse-email (input-stream payload))
-        (catch Exception e
-          (t/log! {:level :error :error e} ["Could not parse a received e-mail; it is discarded:" (.getMessage e)])
-          nil))])
+  "The parsed e-mail, or nil: a parse failure is logged instead of killing the pipeline's item."
+  [payload]
+  (try (parse-email (input-stream payload))
+       (catch Exception e
+         (t/log! {:level :error :error e} ["Could not parse a received e-mail; it is discarded:" (.getMessage e)])
+         nil)))
 
 (defn parser-event-loop
   "Listens to :received-email.
@@ -156,13 +154,12 @@
     (async/pipeline 4
                     events-channel
                     (map (fn [event]
-                           (let [[original-event parsed-email] (parse-or-discard [event (:payload event)])]
+                           (let [parsed-email (parse-or-discard (:payload event))]
                              (cond
-                               (nil? parsed-email) (discarded-email-event original-event :unparseable)
-                               (with-message-id? parsed-email) (parsed-email-event original-event parsed-email)
-                               :else (discarded-email-event original-event :no-message-id)))))
+                               (nil? parsed-email) (discarded-email-event event :unparseable)
+                               (with-message-id? parsed-email) (parsed-email-event event parsed-email)
+                               :else (discarded-email-event event :no-message-id)))))
                     local-channel
                     true
                     (fn [^Throwable th]
-                      (t/log! {:level :error :error th} (.getMessage th))
-                      (.printStackTrace th)))))
+                      (t/log! {:level :error :error th} (.getMessage th))))))
