@@ -176,88 +176,59 @@
     (is (nil? result)))
   "Given a vector of ConnectionData, the function returns nil if it cannot find the correct id.")
 
-(deftest move-emails-test-no-connection
-  (with-redefs [client/connected? (fn [_] false)
-                client/connection-data-from-id (fn [_] {})]
-    (is (false? (client/move-messages-by-id-between-category-folders "fake" "does-no-exist" "test" "test2" {}))))
-  "If the store is not connected, return false immediately.")
+(defn- with-move-stubs
+  "Run f against a connected stub account without a Store and stubbed database writes; overrides
+   ({var fn}) replace any of them."
+  [overrides f]
+  (with-redefs-fn (merge {#'client/connected? (constantly true)
+                          #'client/connection-data-from-id (constantly {:store nil :config {:id 1 :folder "INBOX"}})
+                          #'client/category-flag-color (constantly nil)
+                          #'db/email-location (constantly nil)
+                          #'db/update-email-folder (fn [& _] [{:next.jdbc/update-count 1}])
+                          #'db/update-email-connection (fn [& _] nil)}
+                         overrides)
+    f))
 
-(deftest move-emails-same-folder-leaves-in-place
-  (let [recorded (atom nil)]
-    (with-redefs [client/connected? (fn [_] true)
-                  client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                  db/update-email-folder (fn [message-id folder] (reset! recorded [message-id folder]) [{:next.jdbc/update-count 1}])
-                  db/update-email-connection (fn [_ _] nil)
-                  db/email-location (fn [_] nil)
-                  client/inbox-or-default-category-folder-name (fn [_ _ _] "INBOX")
-                  client/inbox-or-category-folder-name (fn [_ _ _] "INBOX")]
-      (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "n/a" "keep" {})))
-      ;; Even though nothing moved, the resolved folder is recorded so a legacy email stops being nil.
-      (is (= ["msg-id" "INBOX"] @recorded))))
-  "When the resolved source and target folders are identical, the message is left in place, the move reports success without touching IMAP, and the resolved folder is still recorded.")
+(deftest a-move-without-a-connected-store-fails-at-once
+  (with-move-stubs {#'client/connected? (constantly false)}
+    #(is (false? (client/move-messages-by-id-between-category-folders "fake" "does-not-exist" "test" "test2" {})))))
 
-(deftest move-emails-same-custom-folder-leaves-in-place
-  (with-redefs [client/connected? (fn [_] true)
-                client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
-                db/update-email-connection (fn [_ _] nil)
-                db/email-location (fn [_] nil)
-                client/inbox-or-default-category-folder-name (fn [_ _ _] "Archive/Projects")
-                client/inbox-or-category-folder-name (fn [_ _ _] "Archive/Projects")]
-    (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {}))))
-  "The same-folder guard is generic: it applies to any folder, not just the inbox. When source and target both resolve to the same custom folder the message is left in place.")
+(deftest a-move-to-the-folder-the-e-mail-is-in-only-records-it-there
+  ;; The stub account has no Store: touching IMAP would fail the move.
+  (doseq [[situation recorded default-folder category-folder]
+          [["both resolve to the inbox" nil "INBOX" (constantly "INBOX")]
+           ["the same-folder guard applies to any folder" nil "Archive/Projects" (constantly "Archive/Projects")]
+           ["an unrecorded e-mail is looked for in the DEFAULT folder of its category, not its custom destination"
+            nil "Categories/Work" #(if (= % "projects") "Categories/Work" "Custom/WrongSource")]
+           ["the recorded folder is the source, not the folder its category resolves to"
+            "Recorded/Folder" "Never/Used" #(if (= % "projects") "Recorded/Folder" "Derived/Work")]]]
+    (let [recorded-folder (atom nil)]
+      (with-move-stubs {#'db/email-location (constantly (when recorded {:folder recorded}))
+                        #'db/update-email-folder (fn [message-id folder] (reset! recorded-folder [message-id folder]) [{:next.jdbc/update-count 1}])
+                        #'client/inbox-or-default-category-folder-name (fn [_ _ _] default-folder)
+                        #'client/inbox-or-category-folder-name (fn [_ category _] (category-folder category))}
+        (fn []
+          (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {})) situation)
+          (is (= ["msg-id" (category-folder "projects")] @recorded-folder) situation))))))
 
 (deftest copy-message-returns-false-on-failure
   (is (false? (client/copy-message nil nil nil)))
   "copy-message returns false when the IMAP operations throw, so a failed copy+delete is never recorded as a successful move.")
 
-(deftest move-emails-unrecorded-uses-default-category-folder-as-source
-  (with-redefs [client/connected? (fn [_] true)
-                client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
-                db/update-email-connection (fn [_ _] nil)
-                db/email-location (fn [_] nil)
-                ;; default resolver (correct for legacy emails) and the custom-destination resolver
-                ;; return DIFFERENT values; the target resolves to the same value as the default resolver.
-                client/inbox-or-default-category-folder-name (fn [_ _ _] "Categories/Work")
-                client/inbox-or-category-folder-name (fn [_ folder-name _] (if (= folder-name "projects") "Categories/Work" "Custom/WrongSource"))]
-    (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {}))))
-  "For an email with no recorded folder, the source resolves through the DEFAULT category folder, not the (mutable) custom destination. Here that makes source == target so the move is a safe no-op; had the custom-destination resolver been used for the source it would differ and the code would hit the nil store.")
-
-(deftest move-emails-uses-recorded-folder-as-source
-  (with-redefs [client/connected? (fn [_] true)
-                client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 1}])
-                db/update-email-connection (fn [_ _] nil)
-                db/email-location (fn [_] {:folder "Recorded/Folder"})
-                ;; category-derived resolution would give a *different* source ("Derived/Work").
-                client/inbox-or-category-folder-name (fn [_ folder-name _] (if (= folder-name "projects") "Recorded/Folder" "Derived/Work"))]
-    (is (true? (client/move-messages-by-id-between-category-folders "fake" "msg-id" "work" "projects" {}))))
-  "The recorded folder drives source resolution: the recorded source equals the resolved target so the move is a no-op (true). If the category-derived folder were used instead, source would be 'Derived/Work' != target and the code would try to open a (nil) store and fail.")
-
 (deftest move-emails-uses-a-dedicated-store-and-leaves-the-monitor-store-open
   (let [monitored-store (Object.)
         connection-config {:id "conn-1" :folder "INBOX" :auth-type "basic"}
-        connection-data (->ConnectionData connection-config monitored-store nil nil nil)
         move-call (atom nil)]
-    (with-redefs [client/connection-data-from-id (fn [_] connection-data)
-                  client/connected? (fn [_] true)
-                  client/inbox-or-default-category-folder-name (fn [store _ _]
-                                                                 (is (identical? monitored-store store))
-                                                                 "INBOX")
-                  client/inbox-or-category-folder-name (fn [store _ _]
-                                                         (is (identical? monitored-store store))
-                                                         "Categories/Work")
-                  client/move-message-on-dedicated-store! (fn [& args]
-                                                            (reset! move-call args)
-                                                            true)
-                  db/email-location (fn [_] {:folder "INBOX"})
-                  db/update-email-folder (fn [& _]
-                                           (throw (ex-info "The dedicated move owns the folder update" {})))]
-      (is (true? (client/move-messages-by-id-between-category-folders
-                  "conn-1" "msg-id" nil "work" {})))
-      (is (= [connection-config "INBOX" "Categories/Work" "msg-id" nil] @move-call)
-          "The actual move is delegated without opening a folder on the monitored Store")))
+    (with-move-stubs {#'client/connection-data-from-id (constantly (->ConnectionData connection-config monitored-store nil nil nil))
+                      #'client/inbox-or-default-category-folder-name (fn [store _ _] (is (identical? monitored-store store)) "INBOX")
+                      #'client/inbox-or-category-folder-name (fn [store _ _] (is (identical? monitored-store store)) "Categories/Work")
+                      #'client/move-message-on-dedicated-store! (fn [& args] (reset! move-call args) true)
+                      #'db/email-location (constantly {:folder "INBOX"})
+                      #'db/update-email-folder (fn [& _] (throw (ex-info "The dedicated move owns the folder update" {})))}
+      (fn []
+        (is (true? (client/move-messages-by-id-between-category-folders "conn-1" "msg-id" nil "work" {})))
+        (is (= [connection-config "INBOX" "Categories/Work" "msg-id" nil] @move-call)
+            "The actual move is delegated without opening a folder on the monitored Store"))))
   "Recategorization resolves names from the live connection but performs the move on a dedicated Store")
 
 (defn- mime-message [^String raw]
@@ -491,18 +462,14 @@
 
 (deftest saving-without-a-category-change-leaves-the-flag-alone
   (let [applied (atom [])]
-    (with-redefs [client/connection-data-from-id (fn [_] {:config {:id "c1" :folder "INBOX"} :store nil})
-                  client/connected? (constantly true)
-                  client/resolve-move-folders (fn [& _] ["INBOX" "INBOX"])
-                  client/category-flag-color (fn [category] ({"parcels" "orange"} category))
-                  client/apply-flags! (fn [_ emails] (swap! applied conj emails) {})
-                  db/update-email-folder (fn [& _] [{:next.jdbc/update-count 1}])
-                  db/update-email-connection (fn [& _] nil)
-                  db/email-location (fn [_] nil)]
-      (is (true? (client/move-messages-by-id-between-category-folders "c1" "<m@x>" "parcels" "parcels" {})))
-      (is (= [] @applied) "The user may have unflagged it to keep it")
-      (is (true? (client/move-messages-by-id-between-category-folders "c1" "<m@x>" nil "parcels" {})))
-      (is (= [[{:message-id "<m@x>" :folder "INBOX" :flag "orange"}]] @applied)))))
+    (with-move-stubs {#'client/resolve-move-folders (fn [& _] ["INBOX" "INBOX"])
+                      #'client/category-flag-color (fn [category] ({"parcels" "orange"} category))
+                      #'client/apply-flags! (fn [_ emails] (swap! applied conj emails) {})}
+      (fn []
+        (is (true? (client/move-messages-by-id-between-category-folders "c1" "<m@x>" "parcels" "parcels" {})))
+        (is (= [] @applied) "The user may have unflagged it to keep it")
+        (is (true? (client/move-messages-by-id-between-category-folders "c1" "<m@x>" nil "parcels" {})))
+        (is (= [[{:message-id "<m@x>" :folder "INBOX" :flag "orange"}]] @applied))))))
 
 (deftest a-failed-incoming-move-takes-the-flag-away-again
   (let [source (folder-with-permanent-flags true)
@@ -553,15 +520,10 @@
         (is (= 2 @calls) "A failed refresh is retried on the next call")))))
 
 (deftest leaving-an-unstored-e-mail-in-place-is-not-a-success
-  (with-redefs [client/connected? (fn [_] true)
-                client/connection-data-from-id (fn [_] {:store nil :config {:id 1 :folder "INBOX"}})
-                client/inbox-or-default-category-folder-name (fn [_ _ _] "INBOX")
-                client/inbox-or-category-folder-name (fn [_ _ _] "INBOX")
-                client/category-flag-color (constantly nil)
-                db/email-location (fn [_] nil)
-                db/update-email-folder (fn [_ _] [{:next.jdbc/update-count 0}])
-                db/update-email-connection (fn [& _] (throw (ex-info "must not be recorded" {})))]
-    (is (false? (client/move-messages-by-id-between-category-folders "c1" "<gone@x>" "a" "b" {})))))
+  (with-move-stubs {#'client/resolve-move-folders (fn [& _] ["INBOX" "INBOX"])
+                    #'db/update-email-folder (fn [& _] [{:next.jdbc/update-count 0}])
+                    #'db/update-email-connection (fn [& _] (throw (ex-info "must not be recorded" {})))}
+    #(is (false? (client/move-messages-by-id-between-category-folders "c1" "<gone@x>" "a" "b" {})))))
 
 (deftest imap-text-without-a-charset-keeps-its-umlauts
   (let [raw (byte-array (concat (.getBytes "Message-ID: <umlaut@x>\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" "US-ASCII")
@@ -596,19 +558,18 @@
   ;; would send the clean-up and the flags to an account without it.
   (let [recorded (atom [])
         holds? (atom false)]
-    (with-redefs [client/connected? (fn [_] true)
-                  client/connection-data-from-id (fn [_] {:store nil :config {:id "b" :folder "INBOX"}})
-                  client/resolve-move-folders (fn [& _] ["INBOX" "INBOX"])
-                  client/category-flag-color (constantly nil)
-                  db/email-location (fn [_] {:folder "INBOX" :connection-id "a"})
-                  client/email-in-folder? (fn [id folder message-id] (is (= ["b" "INBOX" "<m@x>"] [id folder message-id])) @holds?)
-                  db/update-email-folder (fn [& args] (swap! recorded conj args) [{:next.jdbc/update-count 1}])
-                  db/update-email-connection (fn [& args] (swap! recorded conj args))]
-      (is (= :not-found (client/move-messages-by-id-between-category-folders "b" "<m@x>" "work" "keep" {})))
-      (is (empty? @recorded))
-      (reset! holds? true)
-      (is (true? (client/move-messages-by-id-between-category-folders "b" "<m@x>" "work" "keep" {})))
-      (is (= [["<m@x>" "INBOX"] ["<m@x>" "b"]] @recorded)))))
+    (with-move-stubs {#'client/connection-data-from-id (constantly {:store nil :config {:id "b" :folder "INBOX"}})
+                      #'client/resolve-move-folders (fn [& _] ["INBOX" "INBOX"])
+                      #'db/email-location (constantly {:folder "INBOX" :connection-id "a"})
+                      #'client/email-in-folder? (fn [id folder message-id] (is (= ["b" "INBOX" "<m@x>"] [id folder message-id])) @holds?)
+                      #'db/update-email-folder (fn [& args] (swap! recorded conj args) [{:next.jdbc/update-count 1}])
+                      #'db/update-email-connection (fn [& args] (swap! recorded conj args))}
+      (fn []
+        (is (= :not-found (client/move-messages-by-id-between-category-folders "b" "<m@x>" "work" "keep" {})))
+        (is (empty? @recorded))
+        (reset! holds? true)
+        (is (true? (client/move-messages-by-id-between-category-folders "b" "<m@x>" "work" "keep" {})))
+        (is (= [["<m@x>" "INBOX"] ["<m@x>" "b"]] @recorded))))))
 
 (deftest a-message-without-message-id-gets-the-same-id-over-imap-as-from-an-mbox
   ;; The mbox parser takes the first From address; the Sender header (lists, "on behalf of") used to
