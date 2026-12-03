@@ -153,7 +153,13 @@
               "Could not read innodb_ft_min_token_size; using MariaDB's default value 3.")
       3)))
 
-(defn- in-clause-placeholders [n] (string/join ", " (repeat n "?")))
+(defn- existing-message-ids
+  "The ids among message-ids that have stored headers, share-locked until the transaction commits."
+  [tx message-ids]
+  (into #{} (map :message_id)
+        (jdbc/execute! tx (honey/format {:select [:message-id] :from [:headers] :where [:in :message-id message-ids]
+                                         :lock [:in-share-mode]})
+                       builder-function)))
 
 ;; Insert Clauses
 
@@ -238,7 +244,7 @@
   (when (or (seq ids) (seq bodies))
     (jdbc/with-transaction [tx (ds)]
       (when (seq ids)
-        (jdbc/execute! tx (into [(str "DELETE FROM bodies WHERE id IN (" (string/join ", " (repeat (count ids) "?")) ")")] ids)))
+        (jdbc/execute! tx (honey/format {:delete-from :bodies :where [:in :id ids]})))
       (when (seq bodies)
         (save-bodies tx bodies)))))
 
@@ -706,8 +712,8 @@
     {}
     (into {} (map (juxt :message_id :tokens))
           (jdbc/execute! (ds)
-                         (into [(str "SELECT message_id, tokens FROM training_tokens WHERE version = ? AND message_id IN (" (in-clause-placeholders (count message-ids)) ")") version]
-                               message-ids)
+                         (honey/format {:select [:message-id :tokens] :from [:training-tokens]
+                                        :where [:and [:= :version version] [:in :message-id message-ids]]})
                          builder-function))))
 
 (defn save-training-tokens!
@@ -719,13 +725,8 @@
   (when (seq tokens-by-id)
     (jdbc/with-transaction [tx (ds)]
       (let [ids (vec (keys tokens-by-id))
-            _ (jdbc/execute! tx (into [(str "DELETE FROM training_tokens WHERE message_id IN (" (in-clause-placeholders (count ids)) ")")]
-                                      ids))
-            ;; The shared lock keeps the found headers until the commit.
-            existing (into #{} (map :message_id)
-                           (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count ids)) ") LOCK IN SHARE MODE")]
-                                                   ids)
-                                          builder-function))
+            _ (jdbc/execute! tx (honey/format {:delete-from :training-tokens :where [:in :message-id ids]}))
+            existing (existing-message-ids tx ids)
             now (epoch-seconds)
             rows (into [] (keep (fn [[id tokens]] (when (existing id) [id tokens now version]))) tokens-by-id)]
         ;; Plain INSERT: the DELETE above removed every row of these ids.
@@ -744,15 +745,11 @@
   [message-ids rows]
   (when (seq message-ids)
     (jdbc/with-transaction [tx (ds)]
-      (jdbc/execute! tx (into [(str "DELETE FROM category_scores WHERE message_id IN (" (in-clause-placeholders (count message-ids)) ")")]
-                              message-ids))
+      (jdbc/execute! tx (honey/format {:delete-from :category-scores :where [:in :message-id message-ids]}))
       (when (seq rows)
         (let [row-ids (vec (distinct (map first rows)))
               ;; The shared locks keep the found e-mails and categories until the commit.
-              existing-ids (into #{} (map :message_id)
-                                 (jdbc/execute! tx (into [(str "SELECT message_id FROM headers WHERE message_id IN (" (in-clause-placeholders (count row-ids)) ") LOCK IN SHARE MODE")]
-                                                         row-ids)
-                                                builder-function))
+              existing-ids (existing-message-ids tx row-ids)
               existing-categories (into #{} (map :id) (jdbc/execute! tx ["SELECT id FROM categories LOCK IN SHARE MODE"] builder-function))
               kept (filterv (fn [[message-id category-id]] (and (existing-ids message-id) (existing-categories category-id))) rows)]
           ;; Plain INSERT: the DELETE above removed every row of these e-mails.
@@ -770,10 +767,8 @@
   (if (empty? message-ids)
     {}
     (into {} (map (juxt :message_id :confidence))
-          (jdbc/execute! (ds) (into [(str "SELECT message_id, confidence FROM category_scores WHERE category_id = ? AND message_id IN ("
-                                          (in-clause-placeholders (count message-ids)) ")")
-                                     category-id]
-                                    message-ids)
+          (jdbc/execute! (ds) (honey/format {:select [:message-id :confidence] :from [:category-scores]
+                                             :where [:and [:= :category-id category-id] [:in :message-id message-ids]]})
                          builder-function))))
 
 (defn- existing-parse-failure
@@ -1177,22 +1172,25 @@
 (defn fetch-metadata-for [message-ids]
   (when (seq message-ids)
     (jdbc/execute! (ds)
-                   (into [(str "SELECT message_id, language, language_modified, language_confidence, metadata.category AS category_id, category_modified, category_confidence, categories.name AS category, connection_id FROM metadata LEFT JOIN categories ON metadata.category = categories.id WHERE metadata.message_id IN (" (in-clause-placeholders (count message-ids)) ")")]
-                         message-ids)
+                   (honey/format {:select [:message-id :language :language-modified :language-confidence
+                                           [:metadata.category :category-id] :category-modified :category-confidence
+                                           [:categories.name :category] :connection-id]
+                                  :from [:metadata] :left-join [:categories [:= :metadata.category :categories.id]]
+                                  :where [:in :metadata.message-id message-ids]})
                    builder-function-kebab)))
 
 (defn fetch-bodies-for [message-ids]
   (when (seq message-ids)
     (jdbc/execute! (ds)
-                   (into [(str "SELECT * FROM bodies WHERE message_id IN (" (in-clause-placeholders (count message-ids)) ")")]
-                         message-ids)
+                   (honey/format {:select [:*] :from [:bodies] :where [:in :message-id message-ids]})
                    builder-function-kebab)))
 
 (defn fetch-participants-for [message-ids]
   (when (seq message-ids)
     (jdbc/execute! (ds)
-                   (into [(str "SELECT * FROM communications LEFT JOIN contacts ON contacts.contact_key = communications.contact_key WHERE message_id IN (" (in-clause-placeholders (count message-ids)) ")")]
-                         message-ids)
+                   (honey/format {:select [:*] :from [:communications]
+                                  :left-join [:contacts [:= :contacts.contact-key :communications.contact-key]]
+                                  :where [:in :message-id message-ids]})
                    builder-function-kebab)))
 
 (defn related-data-to-headers
