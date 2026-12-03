@@ -2,6 +2,7 @@
   "Learning categories from e-mails the user moved into category folders, against a real IMAP server
    (GreenMail) and an in-memory stand-in for the database."
   (:require [clojure.test :refer :all]
+            [plauna.test-imap :refer [with-greenmail]]
             [plauna.application :as app]
             [plauna.client :as client]
             [plauna.interfaces :as int]
@@ -121,92 +122,80 @@
     (.appendMessages folder (into-array Message messages))))
 
 (deftest scan-learns-from-messages-moved-into-category-folders
-  (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]
-    (try
-      (.setUser greenmail imap-user "secret")
-      (let [config (connection-config greenmail)
-            categories [{:id 1 :name "work" :destination_folder nil}
-                        {:id 2 :name "news" :destination_folder "Newsletters"}]
-            state (atom {:emails {"<known@x>" {:category-id 2 :confidence 0.7 :folder "INBOX" :connection-id "conn-scan"}
-                                  "<filed@x>" {:category-id 1 :confidence 0.8 :folder "INBOX" :connection-id "conn-scan"}}})
-            context {:db (fake-db state categories) :analyzer analyzer :client email-client}
-            connection-data {:config config}]
-        (with-open [^Store store (client/login config)]
-          (let [work (str "Categories" (client/folder-separator store) "Work")]
-            (append! store work (message "<old@x>" "Filed before Plauna watched"))
-            (append! store "Newsletters")
+  (with-greenmail [greenmail imap-user]
+    (let [config (connection-config greenmail)
+          categories [{:id 1 :name "work" :destination_folder nil}
+                      {:id 2 :name "news" :destination_folder "Newsletters"}]
+          state (atom {:emails {"<known@x>" {:category-id 2 :confidence 0.7 :folder "INBOX" :connection-id "conn-scan"}
+                                "<filed@x>" {:category-id 1 :confidence 0.8 :folder "INBOX" :connection-id "conn-scan"}}})
+          context {:db (fake-db state categories) :analyzer analyzer :client email-client}
+          connection-data {:config config}]
+      (with-open [^Store store (client/login config)]
+        (let [work (str "Categories" (client/folder-separator store) "Work")]
+          (append! store work (message "<old@x>" "Filed before Plauna watched"))
+          (append! store "Newsletters")
 
-            (testing "the first scan only marks where each folder ends"
-              (let [summaries (client/scan-category-folders! connection-data context)]
-                (is (= #{work "Newsletters"} (set (map :folder summaries))))
-                (is (every? :baseline summaries))
-                (is (not (contains? (:emails @state) "<old@x>")))))
+          (testing "the first scan only marks where each folder ends"
+            (let [summaries (client/scan-category-folders! connection-data context)]
+              (is (= #{work "Newsletters"} (set (map :folder summaries))))
+              (is (every? :baseline summaries))
+              (is (not (contains? (:emails @state) "<old@x>")))))
 
-            (append! store work
-                     (message "<known@x>" "Moved by the user")
-                     (message "<filed@x>" "Filed by Plauna itself")
-                     (message "<new@x>" "Never seen before"))
+          (append! store work
+                   (message "<known@x>" "Moved by the user")
+                   (message "<filed@x>" "Filed by Plauna itself")
+                   (message "<new@x>" "Never seen before"))
 
-            (testing "a later scan handles exactly the messages that arrived since"
-              (let [summary (first (filter #(= work (:folder %)) (client/scan-category-folders! connection-data context)))]
-                (is (= {:learned 1 :confirmed 1 :saved 1 :errors 0} (select-keys summary [:learned :confirmed :saved :errors]))))
-              (is (= {:category-id 1 :confidence 1.0 :folder work :connection-id "conn-scan"} (get-in @state [:emails "<known@x>"])))
-              (is (= 0.8 (get-in @state [:emails "<filed@x>" :confidence])))
-              (is (= work (get-in @state [:emails "<filed@x>" :folder])))
-              (is (= {:category-id 1 :confidence 1 :connection-id "conn-scan" :folder work :subject "Never seen before"}
-                     (get-in @state [:emails "<new@x>"]))))
+          (testing "a later scan handles exactly the messages that arrived since"
+            (let [summary (first (filter #(= work (:folder %)) (client/scan-category-folders! connection-data context)))]
+              (is (= {:learned 1 :confirmed 1 :saved 1 :errors 0} (select-keys summary [:learned :confirmed :saved :errors]))))
+            (is (= {:category-id 1 :confidence 1.0 :folder work :connection-id "conn-scan"} (get-in @state [:emails "<known@x>"])))
+            (is (= 0.8 (get-in @state [:emails "<filed@x>" :confidence])))
+            (is (= work (get-in @state [:emails "<filed@x>" :folder])))
+            (is (= {:category-id 1 :confidence 1 :connection-id "conn-scan" :folder work :subject "Never seen before"}
+                   (get-in @state [:emails "<new@x>"]))))
 
-            (testing "nothing is handled twice"
-              (swap! state assoc-in [:emails "<known@x>" :category-id] 99)
-              (let [summaries (client/scan-category-folders! connection-data context)]
-                (is (every? #(zero? (+ (:learned %) (:saved %) (:confirmed %))) summaries)))
-              (is (= 99 (get-in @state [:emails "<known@x>" :category-id])))))))
-      (finally (.stop greenmail)))))
+          (testing "nothing is handled twice"
+            (swap! state assoc-in [:emails "<known@x>" :category-id] 99)
+            (let [summaries (client/scan-category-folders! connection-data context)]
+              (is (every? #(zero? (+ (:learned %) (:saved %) (:confirmed %))) summaries)))
+            (is (= 99 (get-in @state [:emails "<known@x>" :category-id])))))))))
 
 (deftest a-changed-uidvalidity-starts-over-from-the-folder-end
   ;; A server reports a new UIDVALIDITY when a folder was recreated: the saved UIDs then mean nothing.
-  (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]
-    (try
-      (.setUser greenmail imap-user "secret")
-      (let [config (connection-config greenmail)
-            state (atom {:emails {} :watermarks {["conn-scan" "Newsletters"] {:uid-validity -1 :last-uid 0}}})
-            context {:db (fake-db state [{:id 2 :name "news" :destination_folder "Newsletters"}]) :analyzer analyzer :client email-client}]
-        (with-open [^Store store (client/login config)]
-          (append! store "Newsletters" (message "<a@x>" "Filed under the old UIDVALIDITY")))
-        (let [[summary] (client/scan-category-folders! {:config config} context)]
-          (is (:baseline summary))
-          (is (= 1 (get-in @state [:watermarks ["conn-scan" "Newsletters"] :last-uid])))
-          (is (not= -1 (get-in @state [:watermarks ["conn-scan" "Newsletters"] :uid-validity])))
-          (is (empty? (:emails @state)))))
-      (finally (.stop greenmail)))))
+  (with-greenmail [greenmail imap-user]
+    (let [config (connection-config greenmail)
+          state (atom {:emails {} :watermarks {["conn-scan" "Newsletters"] {:uid-validity -1 :last-uid 0}}})
+          context {:db (fake-db state [{:id 2 :name "news" :destination_folder "Newsletters"}]) :analyzer analyzer :client email-client}]
+      (with-open [^Store store (client/login config)]
+        (append! store "Newsletters" (message "<a@x>" "Filed under the old UIDVALIDITY")))
+      (let [[summary] (client/scan-category-folders! {:config config} context)]
+        (is (:baseline summary))
+        (is (= 1 (get-in @state [:watermarks ["conn-scan" "Newsletters"] :last-uid])))
+        (is (not= -1 (get-in @state [:watermarks ["conn-scan" "Newsletters"] :uid-validity])))
+        (is (empty? (:emails @state)))))))
 
 (deftest a-missing-category-folder-is-skipped
-  (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]
-    (try
-      (.setUser greenmail imap-user "secret")
-      (let [state (atom {:emails {}})
-            context {:db (fake-db state [{:id 2 :name "news" :destination_folder "Nowhere"}]) :analyzer analyzer :client email-client}]
-        (is (= [{:folder "Nowhere" :learned 0 :saved 0 :confirmed 0 :errors 0 :missing true}]
-               (client/scan-category-folders! {:config (connection-config greenmail)} context)))
-        (is (nil? (:watermarks @state))))
-      (finally (.stop greenmail)))))
+  (with-greenmail [greenmail imap-user]
+    (let [state (atom {:emails {}})
+          context {:db (fake-db state [{:id 2 :name "news" :destination_folder "Nowhere"}]) :analyzer analyzer :client email-client}]
+      (is (= [{:folder "Nowhere" :learned 0 :saved 0 :confirmed 0 :errors 0 :missing true}]
+             (client/scan-category-folders! {:config (connection-config greenmail)} context)))
+      (is (nil? (:watermarks @state))))))
 
 (deftest a-category-filed-into-the-trash-does-not-learn-from-it
   ;; The clean-up moves the expired e-mails of every other category into the trash as well.
-  (let [greenmail (doto (GreenMail. ServerSetupTest/IMAP) (.start))]
-    (try
-      (.setUser greenmail imap-user "secret")
-      (let [state (atom {:emails {}})
-            context {:db (fake-db state [{:id 2 :name "delete" :destination_folder "Trash"}
-                                         {:id 3 :name "news" :destination_folder "Newsletters"}])
-                     :analyzer analyzer :client email-client}
-            config (connection-config greenmail)]
-        (with-open [^Store store (client/login config)]
-          (append! store "Trash" (message "<t@x>" "Trashed"))
-          (append! store "Newsletters"))
-        (is (= ["Newsletters"] (map :folder (client/scan-category-folders! {:config config} context))))
-        (is (nil? (get-in @state [:watermarks ["conn-scan" "Trash"]]))))
-      (finally (.stop greenmail)))))
+  (with-greenmail [greenmail imap-user]
+    (let [state (atom {:emails {}})
+          context {:db (fake-db state [{:id 2 :name "delete" :destination_folder "Trash"}
+                                       {:id 3 :name "news" :destination_folder "Newsletters"}])
+                   :analyzer analyzer :client email-client}
+          config (connection-config greenmail)]
+      (with-open [^Store store (client/login config)]
+        (append! store "Trash" (message "<t@x>" "Trashed"))
+        (append! store "Newsletters"))
+      (is (= ["Newsletters"] (map :folder (client/scan-category-folders! {:config config} context))))
+      (is (nil? (get-in @state [:watermarks ["conn-scan" "Trash"]]))))))
 
 (deftest scans-are-scheduled-per-connection-and-can-be-turned-off
   (let [scans (deref #'client/category-folder-scans)]
