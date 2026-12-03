@@ -2176,9 +2176,9 @@
               ;; Saving an e-mail the clean-up moved to a holding folder without changing its category
               ;; (only its language, say) must not pull it back into the category folder, where the
               ;; clean-up would never find it again. (One in the trash is restored as before.)
-              (not (and (= (parse-long (str (:category (:params request))))
-                           (:category-id (db/email-category-state (:message-id (:params request)))))
-                        (db/held? (:message-id (:params request)))
+              (not (and (let [state (db/email-category-state (:message-id (:params request)))]
+                          (and (= (parse-long (str (:category (:params request)))) (:category-id state))
+                               (:held? state)))
                         (do (add-to-messages (message :info :msg.e-mail-stays-in-holding-folder)) true))))
        (let [message-id (:message-id (:params request))
              email-before-update (enriched-email-by-message-id message-id)

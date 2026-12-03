@@ -1207,8 +1207,7 @@
   (let [moved (atom 0)
         saved (atom 0)
         placed? (atom true)]
-    (with-redefs [db/email-category-state (fn [_] {:category-id 4 :folder "Temporary" :connection-id "c1"})
-                  db/held? (fn [_] @placed?)
+    (with-redefs [db/email-category-state (fn [_] {:category-id 4 :folder "Temporary" :connection-id "c1" :held? @placed?})
                   server/enriched-email-by-message-id (fn [_] {})
                   db/get-categories (constantly [{:id 4 :name "temp"} {:id 5 :name "work"}])
                   db/category-by-id {4 {:id 4 :name "temp"} 5 {:id 5 :name "work"}}
@@ -1232,7 +1231,6 @@
     (with-redefs [db/email-exists? (constantly true)
                   db/category-by-id (constantly nil)
                   db/email-category-state (fn [_] {:category-id 4})
-                  db/held? (constantly false)
                   server/enriched-email-by-message-id (fn [_] {})
                   app/move-email-to-category (fn [& _] (swap! moved inc) {:result :ok})
                   db/update-metadata-category (fn [& _] (swap! saved inc))

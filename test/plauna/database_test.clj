@@ -268,10 +268,10 @@
     (with-redefs-fn {#'db/category-changed-on (fn [& _] (throw (ex-info "connection lost" {})))}
       (fn [] (is (thrown? Exception (db/save-metadata! "atomic-1" b 1.0 "eng" 1.0 true)))))
     (is (= a (:category-id (db/email-category-state "atomic-1"))) "Nothing was saved when the second write failed")
-    (is (db/held? "atomic-1"))
+    (is (:held? (db/email-category-state "atomic-1")))
     (db/save-metadata! "atomic-1" b 1.0 "eng" 1.0 true)
     (is (= b (:category-id (db/email-category-state "atomic-1"))))
-    (is (not (db/held? "atomic-1")) "The holding folder mark of the old category is gone with it")))
+    (is (not (:held? (db/email-category-state "atomic-1"))) "The holding folder mark of the old category is gone with it")))
 
 (deftest parse-failures-without-uid-are-deduplicated-by-message-number
   (db/record-parse-failure! {:connection-id "conn-nu" :folder "INBOX" :uid nil :message-number 42 :message-id nil :subject nil :error "store gone"})
@@ -384,8 +384,8 @@
                       {:mime-type "text/plain" :subject "t" :message-id "state-2" :date 1 :in-reply-to nil}])
     (db/update-metadata-batch [{:message-id "state-1" :language "eng" :language-confidence 0.9 :category-id cat :category-confidence 0.7 :connection-id "conn-state"}])
     (db/update-email-folder "state-1" "Categories/State-cat")
-    (is (= {:category-id cat :category-confidence 0.7 :folder "Categories/State-cat" :connection-id "conn-state"} (db/email-category-state "state-1")))
-    (is (= {:category-id nil :category-confidence nil :folder nil :connection-id nil} (db/email-category-state "state-2"))
+    (is (= {:category-id cat :category-confidence 0.7 :folder "Categories/State-cat" :connection-id "conn-state" :held? false} (db/email-category-state "state-1")))
+    (is (= {:category-id nil :category-confidence nil :folder nil :connection-id nil :held? false} (db/email-category-state "state-2"))
         "A stored e-mail without metadata is still reported as stored")
     (is (nil? (db/email-category-state "no-such-state")))))
 
@@ -520,9 +520,9 @@
         "Archive days lengthened while the run goes on")
     (is (:placed? (db/email-location "arc-old")))
     (is (not (:placed? (db/email-location "arc-new"))))
-    (is (db/held? "arc-old"))
+    (is (:held? (db/email-category-state "arc-old")))
     (db/mark-email-expired! "arc-old" "Trash")
-    (is (not (db/held? "arc-old")) "In the trash it is no longer held")
+    (is (not (:held? (db/email-category-state "arc-old"))) "In the trash it is no longer held")
     (is (:placed? (db/email-location "arc-old")))))
 
 (deftest a-new-category-takes-an-e-mail-out-of-the-holding-state

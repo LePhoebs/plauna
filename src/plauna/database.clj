@@ -585,14 +585,18 @@
 
 (defn email-category-state
   "What Plauna knows about a stored e-mail's category and location: {:category-id :category-confidence
-   :folder :connection-id} (each nil when unknown), or nil when no e-mail with this message-id is stored."
+   :folder :connection-id :held?} (each nil when unknown), or nil when no e-mail with this message-id is
+   stored. held? is true when the clean-up moved the e-mail to a holding folder (and not on to the trash)
+   and it still has the category it had then."
   [message-id]
-  (let [row (jdbc/execute-one! (ds) (honey/format {:select [:headers.message-id :metadata.category :metadata.category-confidence :metadata.folder :metadata.connection-id]
+  (let [row (jdbc/execute-one! (ds) (honey/format {:select [:headers.message-id :metadata.category :metadata.category-confidence :metadata.folder :metadata.connection-id
+                                                            :metadata.archived-at :metadata.expired-at]
                                                    :from   :headers
                                                    :left-join [:metadata [:= :metadata.message-id :headers.message-id]]
                                                    :where  [:= :headers.message-id message-id]}) builder-function-kebab)]
     (when row {:category-id (:category row) :category-confidence (:category-confidence row)
-               :folder (:folder row) :connection-id (:connection-id row)})))
+               :folder (:folder row) :connection-id (:connection-id row)
+               :held? (and (some? (:archived-at row)) (nil? (:expired-at row)))})))
 
 (defn category-folder-watermark
   "How far the category folder scan has read folder of the connection: {:uid-validity :last-uid}, or nil
@@ -1020,16 +1024,6 @@
                                      :set    {:folder trash-folder :expired-at (epoch-seconds)}
                                      :where  [:= :message-id message-id]})))
 
-(defn held?
-  "Whether the clean-up moved the stored e-mail to a holding folder (and not on to the trash) and it
-   still has the category it had then."
-  [message-id]
-  (some? (jdbc/execute-one! (ds) (honey/format {:select [:message-id]
-                                                :from :metadata
-                                                :where [:and [:= :message-id message-id]
-                                                        [:<> :archived-at nil]
-                                                        [:= :expired-at nil]]})
-                            builder-function-kebab)))
 
 (defn categorized-email-locations
   "Where the stored e-mails of a category live: [{:message-id :folder :connection-id :archived-folder}]
