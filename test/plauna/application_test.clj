@@ -9,17 +9,27 @@
 
 (t/set-ns-filter! {:disallow "plauna.*"})
 
-(deftest basic-auth
-  (let [database (reify int/DB (fetch-connection [_ id] {:id id :auth-type "basic"}))
-        client (reify int/EmailClient (start-monitor [_ config context] {:connected true}))
-        context {:db database :client client}]
-    (is (= {:result :ok} (app/connect-to-client context "abc"))  "Basic authentication calls email-client's login method and returns ok")))
+(defn- connect-with
+  "connect-to-client for a stored connection, its token data and (when provider?) its auth provider; the
+   client's login succeeds."
+  [connection token-data provider?]
+  (app/connect-to-client {:db (reify int/DB
+                                (fetch-connection [_ id] (assoc connection :id id))
+                                (fetch-oauth-token-data [_ _] token-data)
+                                (fetch-auth-provider [_ id] (when provider? {:id id})))
+                          :client (reify int/EmailClient (start-monitor [_ _ _] {:connected true}))}
+                         "abc"))
 
-(deftest basic-auth-2
-  (let [database (reify int/DB (fetch-connection [_ id] {:id id}))
-        client (reify int/EmailClient (start-monitor [_ config context] {:connected true}))
-        context {:db database :client client}]
-    (is (= {:result :ok} (app/connect-to-client context "abc"))  "If no auth-type is defined, fall back on basic auth and return ok")))
+(deftest connect-to-client-by-auth-type
+  (let [oauth2 {:auth-type "oauth2" :auth-provider 2}]
+    (is (= {:result :ok} (connect-with {:auth-type "basic"} nil false)) "Basic authentication logs in")
+    (is (= {:result :ok} (connect-with {} nil false)) "Without an auth-type, basic authentication is used")
+    (is (= {:result :redirect :provider {:id 2}} (connect-with oauth2 nil true))
+        "OAuth2 without token data redirects to the provider")
+    (is (= {:result :ok} (connect-with oauth2 {:access-token "x" :refresh-token "y"} true)) "OAuth2 with token data logs in")
+    (is (= {:result :redirect :provider {:id 2}} (connect-with oauth2 {:access-token "x"} true))
+        "OAuth2 without a refresh token redirects to the provider")
+    (is (= :error (:result (connect-with oauth2 nil false))) "OAuth2 without an auth provider is an error")))
 
 (deftest failed-login-returns-error
   (let [database (reify int/DB (fetch-connection [_ id] {:id id :auth-type "basic"}))
@@ -29,38 +39,6 @@
         context {:db database :client client}]
     (is (= :error (:result (app/connect-to-client context "abc")))
         "A nil start-monitor result (failed login) is reported as an error, not :ok")))
-
-(deftest oauth2-auth
-  (let [database (reify int/DB
-                   (fetch-connection [_ id] {:id id :auth-type "oauth2" :auth-provider 2})
-                   (fetch-oauth-token-data [_ id] nil)
-                   (fetch-auth-provider [_ id] {:id id}))
-        client (reify int/EmailClient (start-monitor [_ config context] {:connected true}))
-        context {:db database :client client}]
-    (is (= {:result :redirect, :provider {:id 2}}
-           (app/connect-to-client context "abc"))
-        "auth-type 'oauth2' with auth provider but no token data returns a :redirect with the provider")))
-
-(deftest oauth2-auth-2
-  (let [database (reify int/DB
-                   (fetch-connection [_ id] {:id id :auth-type "oauth2" :auth-provider 2})
-                   (fetch-oauth-token-data [_ id] {:access-token "not empty" :refresh-token "not empty"})
-                   (fetch-auth-provider [_ id] {:id id}))
-        client (reify int/EmailClient (start-monitor [_ config context] {:connected true}))
-        context {:db database :client client}]
-    (is (= {:result :ok}
-           (app/connect-to-client context "abc"))
-        "auth-type 'oauth2' with auth provider and token data calls client login and returns ok")))
-
-(deftest oauth2-auth-3
-  (let [database (reify int/DB
-                   (fetch-connection [_ id] {:id id :auth-type "oauth2" :auth-provider 2})
-                   (fetch-oauth-token-data [_ id] nil)
-                   (fetch-auth-provider [_ id] nil))
-        client (reify int/EmailClient (start-monitor [_ config context] {:connected true}))
-        context {:db database :client client}]
-    (is (= :error (:result (app/connect-to-client context "abc"))))
-    "auth-type 'oauth2' with no auth provider returns an errorq"))
 
 (deftest a-missing-oauth-provider-does-not-log-the-stored-password
   ;; The exception is logged with its data, and its text includes that data.
@@ -73,17 +51,6 @@
     (is (= :error (:result result)))
     (is (= {:connection-id "abc" :user "me" :host "imap.example.com"} (ex-data (:exception result))))
     (is (not (clojure.string/includes? (str (:exception result)) "stored-imap-password")))))
-
-(deftest oauth2-auth-4
-  (let [database (reify int/DB
-                   (fetch-connection [_ id] {:id id :auth-type "oauth2" :auth-provider 2})
-                   (fetch-oauth-token-data [_ id] {:access-token "not empty"})
-                   (fetch-auth-provider [_ id] {:id id}))
-        client (reify int/EmailClient (start-monitor [_ config context] {:connected true}))
-        context {:db database :client client}]
-    (is (= {:result :redirect, :provider {:id 2}}
-           (app/connect-to-client context "abc"))
-        "auth-type 'oauth2' with auth provider and access token but no refresh token calls client login and returns ok")))
 
 (defn- stub-emails-db
   "A reify int/DB with every method fetch-emails needs: the categories, the three distinct-value
