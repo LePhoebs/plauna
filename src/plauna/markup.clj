@@ -143,11 +143,6 @@
 
 (add-filter! :confidence-percent confidence->percent)
 
-(def default-category-color
-  "Used for a category saved before color-coding existed, or with a corrupted value.
-   Must match plauna.application/default-category-color."
-  "#9ca3af")
-
 (defn- script-safe-json
   "JSON for an inline <script>: < is escaped too, so no value can close the script element or open an
    HTML comment in it."
@@ -161,7 +156,7 @@
 (add-filter! :category-color
              ;; Re-validate here too (not just on save): renders straight into a style="" attribute,
              ;; so a malformed value must never reach the page even if it somehow got into the DB.
-             (fn [color] (if (re-matches #"#[0-9a-fA-F]{6}" (str color)) color default-category-color)))
+             (fn [color] (or (app/clean-color color) app/default-category-color)))
 
 (defn list-date
   "How the e-mail list shows a date: the time for today, day and month for this year, the full date

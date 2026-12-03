@@ -211,7 +211,7 @@
 (defn- category-tokens->numeric-ids
   "Parse every token except uncategorized-token as a category id; non-numeric tokens are dropped."
   [tokens]
-  (keep (fn [token] (when (not= uncategorized-token token) (try (Integer/parseInt token) (catch NumberFormatException _ nil))))
+  (keep (fn [token] (when (not= uncategorized-token token) (parse-long (str token))))
         tokens))
 
 (defn- category-ids->where
@@ -263,12 +263,16 @@
                               :from [:parse-batch-emails]
                               :where [:= :parse-batch-emails.batch-id batch-id]}]))
 
+(def suggestion-method-order
+  "The suggestion methods in the order the category page shows them."
+  ["sender" "domain" "model"])
+
 (def suggestion-methods
   "How the suggestion filter finds e-mails that may belong into a category: \"sender\" - a sender
    address that already has e-mails in the category; \"domain\" - the same for the sender's domain;
    \"model\" - the stored model score for the category (see the category_scores table) reaches the
    minimum probability."
-  #{"sender" "domain" "model"})
+  (set suggestion-method-order))
 
 (def default-suggestion-min-percent 50)
 
@@ -345,21 +349,16 @@
                                 (if where {:where where} {})))
       0))
 
-(def suggestion-method-order
-  "The suggestion methods in the order the category page shows them."
-  ["sender" "domain" "model"])
-
 (defn suggestion-counts
   "How many e-mails each suggestion method finds for the category (see suggestion->where), as
-   {\"sender\" n \"domain\" n \"model\" n}, with min-percent for the model method. methods limits it
+   {\"sender\" n \"domain\" n \"model\" n}, with min-percent (cleaned, see suggestion-parameters) for the
+   model method. methods limits it
    to some of them (each count is a query over the whole mailbox)."
   [context category-id min-percent methods]
   (let [db (:db context)]
     (into {} (for [method suggestion-method-order
                    :when (some #{method} methods)]
-               [method (count-emails db (suggestion->where (suggestion-parameters {:suggest-category (str category-id)
-                                                                                   :suggest-by method
-                                                                                   :suggest-min (str min-percent)})))]))))
+               [method (count-emails db (suggestion->where {:category-id category-id :method method :min-percent min-percent}))]))))
 
 (defn category-email-count
   "How many e-mails have the category."
@@ -372,10 +371,10 @@
 
 (defn suggestion-candidates
   "The e-mails a suggestion method finds for the category, without bodies: for the model method the
-   most likely first, otherwise the newest first. At most max-suggestion-candidates."
+   most likely first, otherwise the newest first. At most max-suggestion-candidates. method and
+   min-percent are cleaned already (see suggestion-parameters)."
   [context category-id method min-percent]
-  (let [{:keys [method] :as suggestion} (suggestion-parameters {:suggest-category (str category-id) :suggest-by method
-                                                                :suggest-min (str min-percent)})]
+  (let [suggestion {:category-id category-id :method method :min-percent min-percent}]
     (:data (int/fetch-emails (:db context)
                              {:entity :enriched-email :strict false :with-bodies false
                               :page (page/page-request 1 max-suggestion-candidates)}
@@ -442,18 +441,12 @@
   "Used for the 'n/a' pseudo-category and any category saved before color-coding existed."
   "#9ca3af")
 
-(defn- valid-hex-color?
-  "True for a '#' followed by exactly 6 hex digits, the format <input type=\"color\"> always submits.
-   Rejects anything else so a hand-crafted request can't smuggle arbitrary text into the color
-   attribute rendered on every category select."
+(defn clean-color
+  "A '#' followed by exactly 6 hex digits (the format <input type=\"color\"> always submits), trimmed;
+   nil for anything else, so it falls back to default-category-color and a hand-crafted request can't
+   smuggle arbitrary text into the color attribute rendered on every category select."
   [color]
-  (boolean (re-matches #"#[0-9a-fA-F]{6}" (or color ""))))
-
-(defn- clean-color
-  "A valid hex color, trimmed; nil for a blank or invalid one so it falls back to default-category-color."
-  [color]
-  (let [trimmed (when (string? color) (str/trim color))]
-    (when (valid-hex-color? trimmed) trimmed)))
+  (when (string? color) (re-matches #"#[0-9a-fA-F]{6}" (str/trim color))))
 
 (defn categories
   "There is no entry for 'no category' in the database. This function adds one (id nil, named in the
@@ -467,8 +460,7 @@
 (defn- connect-lock
   "One lock object per connection id."
   [id]
-  (or (get @connect-locks id)
-      (get (swap! connect-locks (fn [locks] (if (contains? locks id) locks (assoc locks id (Object.))))) id)))
+  (get (swap! connect-locks update id #(or % (Object.))) id))
 
 (defn with-connection-lock
   "Call f while no connect of connection id runs (see connect-to-client): deleting or disconnecting a
