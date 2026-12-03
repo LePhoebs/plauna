@@ -163,7 +163,7 @@ Select this file with =--config-file /path/to/config.edn= or =CONFIG_FILE=/path/
 
 *** settings.json
 
-Application preferences are stored in =settings.json= in the data directory (default =/var/lib/plauna/settings.json=). The file is created automatically on first startup. It also holds the key that signs the session cookies and the mTLS proxy secret, so Plauna makes it readable by its own user only (also an existing file, at startup). Edit the user-facing values through "System" → "General" so they are validated and scheduler changes take effect immediately.
+Application preferences are stored in =settings.json= in the data directory (default =/var/lib/plauna/settings.json=). The file is created automatically on first startup. It also holds the key that signs the session cookies and the mTLS proxy secret, so Plauna writes it readable by its own user only. Edit the user-facing values through "System" → "General" so they are validated and scheduler changes take effect immediately.
 
 Example file with the user-facing keys (the initial =time-zone= is the host system's zone):
 
@@ -194,8 +194,6 @@ Plauna also keeps a few internal values in this file (the session signing key, t
 Plauna keeps Naive Bayes and MaxEnt model files side by side. When you select a different model on the "Model" page under "Thresholds and model type", Plauna opens a confirmation dialog. For the first switch, keep the option to use the current category assignments enabled and enter =Start training= exactly. Plauna then treats the current assignments as correct training examples. The previous model remains active until training of the complete target model succeeds; a failed switch therefore does not leave categorization without a usable model.
 
 Both newly trained algorithms use namespaced features for the sender's address and domain, the From address and domain, the subject and up to 500 normalized body tokens. The sender is the =Sender= header (a mailing service's address for many newsletters), else the From address; e-mails stored before Plauna kept both simply lack the From features. Words are split at every kind of space, no-break spaces included, the same way for training and prediction. The displayed category confidence is the selected model's combined probability across those features, not three separate confidence values. On the detail page of an e-mail, "Model Scores" shows what the current model computes for it when the page is opened: the five most likely categories and their probabilities, regardless of the threshold. For a categorized e-mail the assigned category is shown in bold; it can differ from the top score, for example after a manual change or a retraining. Nothing of this is stored. A category or language changed manually is stored with 100% confidence because it represents an explicit user decision rather than a model prediction.
-
-If you are upgrading from an earlier version that stored preferences in the database, Plauna migrates them into =settings.json= automatically on the first startup after the upgrade.
 
 *** Order of Priority
 
