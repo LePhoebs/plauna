@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### 💥 Breaking changes
+
+- Plauna runs on MariaDB only. SQLite support, the web migration from SQLite to MariaDB with its
+  maintenance mode, and the database page's card for the old SQLite file are removed. The connection
+  comes from `db-config.edn`, and `PLAUNA_DB_*` environment variables now always take precedence over
+  it; `PLAUNA_DB_TYPE` is no longer needed, and a configuration that still asks for SQLite stops the
+  start with that message. Two migrations run at the next start: V28 drops two indexes that only
+  repeated a primary key or a unique index, V29 rewrites participant types stored the upstream way
+  (`:sender`) without the colon. The test suite runs against a throwaway MariaDB server
+  (`scripts/test-with-mariadb.sh`), in the Docker build as well.
+- Model files in the old format (`train-<language>.bin`, category names as labels) and the one-time
+  migrations of the upstream preferences are no longer read.
+
 ### ✨ Features
 
 - A category can move its e-mails to a holding folder (by default `Temporary`) a chosen number of days
