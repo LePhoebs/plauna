@@ -12,7 +12,7 @@
     <script src="/js/pull-to-refresh.js" defer></script>
     {% block head-extra %}{% endblock %}
   </head>
-  <body class="bg-base-200 text-base-content text-sm">
+  <body class="bg-base-200 text-base-content text-sm" data-discard-changes="{% t shell.discard-changes %}">
     <!-- The navigation's icons, drawn once for the sidebar and the phone's bar. -->
     <svg hidden>
       <symbol id="icon-emails" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v12H4z"/><path d="m4 7 8 6 8-6"/></symbol>

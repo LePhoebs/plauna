@@ -10,6 +10,7 @@
             [plauna.database :as db]
             [plauna.db-config]
             [plauna.files :as files]
+            [plauna.markup :as markup]
             [plauna.preferences :as preferences]
             [plauna.server :as server]
             [next.jdbc])
@@ -377,6 +378,16 @@
     (let [connection (server/connection-information "connection-1")]
       (is (= "imap.example.com" (:host connection)))
       (is (not (contains? connection :secret))))))
+
+(deftest connections-list-context-excludes-the-stored-imap-secrets
+  (let [listed (atom nil)]
+    (with-redefs [db/get-connections (constantly [{:id "connection-1" :host "imap.example.com"
+                                                   :secret "must-not-enter-template-context"}])
+                  client/monitor->map (fn [_] {:connected false})
+                  markup/connections-list (fn [connections & _] (reset! listed connections) "")]
+      ((server/make-routes {}) {:request-method :get :uri "/admin/connections" :headers {}})
+      (is (= ["imap.example.com"] (map :host @listed)))
+      (is (not-any? #(contains? % :secret) @listed)))))
 
 (deftest the-rescan-label-and-the-rescan-action-use-the-same-watched-folder
   (let [live (client/->ConnectionData {:id "connection-1" :folder "INBOX"} nil nil nil nil)]

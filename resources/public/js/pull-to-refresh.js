@@ -95,7 +95,7 @@
   function finish() {
     if (!pulling) { tracking = false; return; }
     if (distance < THRESHOLD
-        || (formDirty && !window.confirm('Discard your unsaved changes and reload the page?'))) {
+        || (formDirty && !window.confirm(document.body.dataset.discardChanges))) {
       reset();
       return;
     }

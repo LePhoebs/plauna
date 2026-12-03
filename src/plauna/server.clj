@@ -1039,17 +1039,20 @@
 
 (defonce ^:private retention-scheduler (atom nil))
 
-(defn retention-summary-text [{:keys [archived trashed protected skipped missing elsewhere failed offline no-trash no-holding-folder]}]
-  (st/join ", " (remove nil? [(when (pos? (or archived 0)) (str archived " moved to the holding folder"))
-                             (str (or trashed 0) " moved to the trash")
-                             (when (pos? (or protected 0)) (str protected " kept because their flag was removed"))
-                             (when (pos? (or skipped 0)) (str skipped " kept because their category, location or expiry changed"))
-                             (when (pos? (or elsewhere 0)) (str elsewhere " kept because they are not in the folder the clean-up works on"))
-                             (when (pos? (or missing 0)) (str missing " no longer in their folder"))
-                             (when (pos? (or offline 0)) (str offline " waiting for a disconnected account"))
-                             (when (pos? (or no-trash 0)) (str no-trash " kept because the account has no trash folder"))
-                             (when (pos? (or no-holding-folder 0)) (str no-holding-folder " kept because their holding folder could not be created"))
-                             (when (pos? (or failed 0)) (str failed " failed"))])))
+(defn- retention-summary-parts
+  "What a retention run did, as i18n parts (see i18n/join-parts): the trash count always, the rest only
+   when it happened."
+  [{:keys [archived trashed protected skipped missing elsewhere failed offline no-trash no-holding-folder]}]
+  (into [] (keep (fn [[k n always?]] (when (or always? (pos? (or n 0))) [k [(or n 0)]])))
+        [[:retention.archived archived] [:retention.trashed trashed true] [:retention.protected protected]
+         [:retention.skipped skipped] [:retention.elsewhere elsewhere] [:retention.missing missing]
+         [:retention.offline offline] [:retention.no-trash no-trash]
+         [:retention.no-holding-folder no-holding-folder] [:retention.failed failed]]))
+
+(defn retention-summary-text
+  "The summary of a retention run in English, for the log."
+  [totals]
+  (binding [i18n/*lang* :en] (i18n/join-parts (retention-summary-parts totals))))
 
 (defn- archive-candidates
   "The e-mails that have been in a category with a holding folder for its archive days."
@@ -1150,7 +1153,7 @@
           (let [totals (run-retention!)]
             (cond (nil? totals) (add-to-messages (message :info :msg.another-clean-up-was-already-running))
                   (:error totals) (add-to-messages (message :alert :msg.the-clean-up-failed-please-see))
-                  :else (add-to-messages {:type :success :content (str "Clean-up finished: " (retention-summary-text totals) ".")}))))
+                  :else (add-to-messages (message :success :msg.clean-up-finished {:parts (retention-summary-parts totals)})))))
         true)))
 
 (defn flag-existing-emails!
@@ -2303,10 +2306,14 @@
        (bad-request-response "Invalid e-mail id.")))
 
    (comp/GET "/admin/connections" _
-     (let [messages (take-messages!)]
-       (if (seq messages)
-         (success-html-with-body (markup/connections-list (mapv (fn [conn] (merge conn (client/monitor->map (get @client/connections (:id conn))))) (db/get-connections)) messages))
-         (success-html-with-body (markup/connections-list (mapv (fn [conn] (merge conn (client/monitor->map (get @client/connections (:id conn))))) (db/get-connections)))))))
+     ;; As on the account page, a stored password never enters the template context.
+     (let [connections (mapv (fn [conn] (-> (merge conn (client/monitor->map (get @client/connections (:id conn))))
+                                            (dissoc :secret)))
+                             (db/get-connections))
+           messages (take-messages!)]
+       (success-html-with-body (if (seq messages)
+                                 (markup/connections-list connections messages)
+                                 (markup/connections-list connections)))))
 
    (comp/POST "/admin/connections" request
      (let [params (:params request)

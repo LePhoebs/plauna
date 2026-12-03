@@ -29,10 +29,25 @@
   (let [k (keyword (name k))]
     (or (get-in @texts [*lang* k]) (get-in @texts [:en k]) (name k))))
 
+(declare join-parts)
+
+(defn- resolve-arg
+  "An argument as text. {:parts [[k args] ...]} is a text composed of parts, translated like the text
+   around it: a toast of a background job is stored before the language of the page showing it is known."
+  [arg]
+  (if-let [parts (and (map? arg) (:parts arg))]
+    (join-parts parts)
+    arg))
+
 (defn t
   "The text of key in the current language, with {0}, {1} ... replaced by args."
   ([k] (t k nil))
-  ([k args] (fill (text-of k) args)))
+  ([k args] (fill (text-of k) (map resolve-arg args))))
+
+(defn join-parts
+  "Texts given as [k args], joined by \", \"."
+  [parts]
+  (str/join ", " (map (fn [[k args]] (t k args)) parts)))
 
 (defn- quality
   "The q value of one Accept-Language entry (\"de;q=0.8\" → 0.8), 1.0 without one."

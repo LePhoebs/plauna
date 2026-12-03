@@ -30,6 +30,14 @@
     (is (= "3 E-Mails ausgewählt" (i18n/t :list.selected-many [3])))
     (is (= "no.such.text" (i18n/t :no.such.text)) "An unknown key shows itself")))
 
+(deftest a-text-composed-of-parts-is-translated-with-the-text-around-it
+  (let [summary {:parts [[:retention.archived [3]] [:retention.trashed [1]]]}]
+    (is (= "Clean-up finished: 3 moved to the holding folder, 1 moved to the trash."
+           (i18n/t :msg.clean-up-finished [summary])))
+    (binding [i18n/*lang* :de]
+      (is (= "Aufräumen fertig: 3 in den Zwischenordner verschoben, 1 in den Papierkorb verschoben."
+             (i18n/t :msg.clean-up-finished [summary]))))))
+
 (deftest the-browser-decides-the-language-unless-it-is-fixed
   (is (= :de (i18n/browser-language "de-DE,de;q=0.9,en;q=0.8")))
   (is (= :en (i18n/browser-language "en-GB,en;q=0.9,de;q=0.8")))

@@ -37,6 +37,12 @@ All notable changes to this project will be documented in this file.
 
 ### 🐛 Bug Fixes
 
+- The accounts list no longer passes the stored IMAP passwords into its page template (they were never
+  shown, the account page already left them out).
+- The result of "Move expired e-mails to the trash now" and the question before a pull-to-refresh
+  discards unsaved changes are translated; they were always English.
+- The web app manifest names the app and its 512 px icon exists, so installing Plauna on a phone shows
+  its name and a sharp icon.
 - With at least one OAuth provider, the provider table of an account page left a `<form>` open inside
   the table, so the browser dropped the next form on the page: "Save" of the second provider did
   nothing, and the first "Retry"/"Move" button below the card submitted the wrong form. The forms now
