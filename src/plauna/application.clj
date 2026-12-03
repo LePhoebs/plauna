@@ -709,8 +709,11 @@
   (let [{:keys [db selections date-filter other-where]} (filter-scope context parameters)
         {category-selection :category subject-selection :subject from-selection :from to-selection :to} selections
         cat-list (categories db)
-        column-filter-active? (boolean (some selection-filter-active? [subject-selection from-selection to-selection category-selection]))
-        show-column-filters? (or column-filter-active? (= "on" (:filters parameters)))
+        subject-active? (selection-filter-active? subject-selection)
+        from-active? (selection-filter-active? from-selection)
+        to-active? (selection-filter-active? to-selection)
+        category-active? (selection-filter-active? category-selection)
+        show-column-filters? (or subject-active? from-active? to-active? category-active? (= "on" (:filters parameters)))
         suggestion (suggestion-parameters parameters)
         where (other-where nil)
         ;; Model suggestions come most likely first: the list is meant to be reviewed from the top. The
@@ -730,18 +733,14 @@
         last-page (page/calculate-pages-total (or (:total first-result) 0) (:size page-req))
         result (if (and (empty? (:data first-result)) (> (long (or (:page first-result) 1)) last-page))
                  (fetch-page (assoc page-req :page last-page))
-                 first-result)]
-    (let [subject-active? (selection-filter-active? subject-selection)
-          from-active? (selection-filter-active? from-selection)
-          to-active? (selection-filter-active? to-selection)
-          category-active? (selection-filter-active? category-selection)
-          search-active? (not (str/blank? (:search-text parameters)))
-          date-active? (some? date-filter)
-          batch-active? (some? (batch->where (:batch parameters)))
-          suggestion-active? (some? suggestion)
-          metadata-active? (contains? #{"enriched-only" "without-category" "model-assigned"} (:filter parameters))]
-      {:data (:data result)
-       :parameters {:filter (:filter parameters)
+                 first-result)
+        search-active? (not (str/blank? (:search-text parameters)))
+        date-active? (some? date-filter)
+        batch-active? (some? (batch->where (:batch parameters)))
+        suggestion-active? (some? suggestion)
+        metadata-active? (some? (filter->where (:filter parameters)))]
+    {:data (:data result)
+     :parameters {:filter (:filter parameters)
                   :batch (when batch-active? (:batch parameters))
                   :batch-active? batch-active?
                   :batch-filter-label (when batch-active? (batch-filter-label db (:batch parameters)))
@@ -792,7 +791,7 @@
                   :date-active? date-active?
                   :any-filter-active? (boolean (or search-active? date-active? metadata-active? batch-active? suggestion-active?
                                                    subject-active? from-active? to-active? category-active?))}
-       :optional {:categories cat-list}})))
+     :optional {:categories cat-list}}))
 
 (defn category-name-problem
   "Why a category name cannot be used, or nil when it is fine. Category names become IMAP folder names
@@ -1241,31 +1240,30 @@
   "Process message number n of a folder opened for bulk reading. Returns :processed, :skipped or :error.
    The Message-ID is read on its own first: an already stored message is recognised from that one
    small header fetch, so re-scanning a folder that is mostly known does not download every body again."
-  [client n folder-name folder options {:keys [db] :as context} messages-result]
-  (let [connection-id (:connection-id messages-result)]
-    (try
-      (let [known-message-id (int/nth-message-id-from-folder client n folder)
-            ;; One lookup tells whether the e-mail is stored, where, and with which category.
-            state (some->> known-message-id (int/fetch-email-category-state db))]
-        (if (some? state)
-          (or
-           (when (and (:recategorize-known? options) (some? (:assigned-category-id options)))
-             (recategorize-known-email! client n folder-name folder options context connection-id known-message-id state))
-           (let [;; Stored from THIS folder by an earlier run (still here until moved), or a duplicate of an
-                 ;; e-mail that was stored from another folder or account.
-                 outcome (if (= folder-name (:folder state)) :skipped-here :skipped-elsewhere)]
-            (t/log! :debug ["Email number" n "(" known-message-id ") already in database — skipping (" (name outcome) ")"])
-            (when (and (:relocate? options) (= :skipped-elsewhere outcome))
-              (relocate-known-email! context known-message-id state connection-id folder-name))
-            (resolve-parse-failures-safely! db connection-id folder-name nil known-message-id (:known-failures options))
-            outcome))
-          (let [email-message (int/nth-email-from-folder client n folder)
-                {:keys [status]} (incoming-email-workflow email-message connection-id folder options context)]
-            (finish-processed-email! db email-message status connection-id folder-name nil options))))
-      (catch Exception e
-        (t/log! :error ["Skipping email number" n "from folder" folder-name "because it could not be read or processed:" e])
-        (record-parse-failure-safely! client db n folder-name folder connection-id e)
-        :error))))
+  [client n folder-name folder options {:keys [db] :as context} connection-id]
+  (try
+    (let [known-message-id (int/nth-message-id-from-folder client n folder)
+          ;; One lookup tells whether the e-mail is stored, where, and with which category.
+          state (some->> known-message-id (int/fetch-email-category-state db))]
+      (if (some? state)
+        (or
+         (when (and (:recategorize-known? options) (some? (:assigned-category-id options)))
+           (recategorize-known-email! client n folder-name folder options context connection-id known-message-id state))
+         (let [;; Stored from THIS folder by an earlier run (still here until moved), or a duplicate of an
+               ;; e-mail that was stored from another folder or account.
+               outcome (if (= folder-name (:folder state)) :skipped-here :skipped-elsewhere)]
+           (t/log! :debug ["Email number" n "(" known-message-id ") already in database — skipping (" (name outcome) ")"])
+           (when (and (:relocate? options) (= :skipped-elsewhere outcome))
+             (relocate-known-email! context known-message-id state connection-id folder-name))
+           (resolve-parse-failures-safely! db connection-id folder-name nil known-message-id (:known-failures options))
+           outcome))
+        (let [email-message (int/nth-email-from-folder client n folder)
+              {:keys [status]} (incoming-email-workflow email-message connection-id folder options context)]
+          (finish-processed-email! db email-message status connection-id folder-name nil options))))
+    (catch Exception e
+      (t/log! :error ["Skipping email number" n "from folder" folder-name "because it could not be read or processed:" e])
+      (record-parse-failure-safely! client db n folder-name folder connection-id e)
+      :error)))
 
 (defn- retry-one-failure!
   "Re-read one previously failed message by UID. Returns :processed, :skipped, :gone or :errors."
@@ -1319,6 +1317,18 @@
       (try (on-complete result)
            (catch Throwable e (t/log! {:level :error :error e} [label "completion callback failed"]))))))
 
+(defn- run-over-folder!
+  "The frame of a background run over a folder opened for bulk reading: body-fn computes the summary
+   on another thread (see run-completing!), the folder is closed afterwards however body-fn ends, then
+   after-close! runs (it may open its own connection), and :on-complete of options gets the summary."
+  [label client bulk options base-summary body-fn after-close!]
+  (run-completing! label (or (:on-complete options) (fn [_] nil)) base-summary
+                   (fn []
+                     (try (body-fn)
+                          (finally
+                            (int/close-folder-for-bulk-read client bulk)
+                            (after-close!))))))
+
 (defn retry-failed-messages!
   "Re-read previously failed messages of one folder by their IMAP UID and run them through the normal
    workflow (categorize, save, optionally move). Runs on a background thread. options are those of
@@ -1330,20 +1340,18 @@
         folder (:folder bulk)
         connection-id (:connection-id bulk)
         options (assoc options :known-failures (known-failures db connection-id folder-name))
-        on-complete (or (:on-complete options) (fn [_] nil))
         base {:folder folder-name :message-count (:message-count bulk) :batch-size nil
               :processed 0 :skipped 0 :gone 0 :errors 0 :examined 0 :remaining 0}]
-    (run-completing! (str "Retrying failed messages of " folder-name) on-complete base
-                     (fn []
-                       (let [result (try
-                                      (reduce (fn [summary failure]
-                                                (let [outcome (retry-one-failure! client db folder folder-name connection-id options failure context)]
-                                                  (-> summary (update outcome inc) (update :examined inc))))
-                                              base
-                                              failures)
-                                      (finally (int/close-folder-for-bulk-read client bulk)))]
-                         (t/log! :info ["Finished retrying" (:examined result) "failed message(s) in" folder-name "-" (:processed result) "new," (:skipped result) "already stored," (:gone result) "gone," (:errors result) "failed again"])
-                         result)))
+    (run-over-folder! (str "Retrying failed messages of " folder-name) client bulk options base
+                      (fn []
+                        (let [result (reduce (fn [summary failure]
+                                               (let [outcome (retry-one-failure! client db folder folder-name connection-id options failure context)]
+                                                 (-> summary (update outcome inc) (update :examined inc))))
+                                             base
+                                             failures)]
+                          (t/log! :info ["Finished retrying" (:examined result) "failed message(s) in" folder-name "-" (:processed result) "new," (:skipped result) "already stored," (:gone result) "gone," (:errors result) "failed again"])
+                          result))
+                      (fn []))
     (count failures)))
 
 (def ^:private batch-move-chunk-size
@@ -1431,7 +1439,7 @@
   "Walk the sequence numbers of a folder from newest to oldest and process each message, stopping
    early once batch-size messages were newly saved, or when consecutive-error-limit messages in a row
    could not be read (the summary then carries :aborted). Returns the summary map."
-  [client folder-name folder options context bulk sequence-numbers summary]
+  [client folder-name folder options context connection-id sequence-numbers summary]
   (let [batch-size (:batch-size options)]
     (loop [remaining-numbers sequence-numbers
            prefetched #{}
@@ -1456,7 +1464,7 @@
                            (let [chunk (take prefetch-chunk-size remaining-numbers)]
                              (prefetch-identities-safely! client folder chunk)
                              (set chunk)))
-              outcome (process-nth-email-from-folder client n folder-name folder options context bulk)
+              outcome (process-nth-email-from-folder client n folder-name folder options context connection-id)
               ;; A re-categorized known e-mail is still a known one: it does not count towards the batch.
               counter (case outcome :processed :processed (:skipped :skipped-here :skipped-elsewhere :recategorized) :skipped :errors)]
           (recur (rest remaining-numbers)
@@ -1520,11 +1528,11 @@
         message-count (:message-count bulk)
         batch-size (:batch-size options)
         since-days (:since-days options)
-        options (cond-> (assoc options :known-failures (known-failures db (:connection-id bulk) folder-name))
+        connection-id (:connection-id bulk)
+        options (cond-> (assoc options :known-failures (known-failures db connection-id folder-name))
                   ;; Flags of re-categorized e-mails that stay in place: applied over one connection after
                   ;; the run instead of one login per e-mail.
                   (:recategorize-known? options) (assoc :flag-jobs (atom [])))
-        on-complete (or (:on-complete options) (fn [_] nil))
         ;; Searching can fail (e.g. the connection dropped): the dedicated Store opened above must not leak.
         sequence-numbers (try (sequence-numbers-to-read client bulk options context)
                               (catch Throwable e
@@ -1540,28 +1548,26 @@
                        (if batch-size (str "(stopping after " batch-size " newly saved emails)") "")])
         ;; A real thread (run-completing! uses async/thread), not async/go: each email does blocking JDBC
         ;; and IMAP work, and a long blocking loop inside a go block would tie up a shared dispatch thread.
-        (run-completing! (str "Parsing " folder-name) on-complete summary
-                         (fn []
-                           (let [result (try
-                                          ;; Iterate sequence numbers high -> low. When move? is enabled a processed message is moved
-                                          ;; out and expunged, which shifts the sequence numbers of all HIGHER messages down by one.
-                                          ;; Going downward means the numbers we have not processed yet are never affected, so no
-                                          ;; message is skipped or referenced after it moved. (Sequence numbers are 1-based.)
-                                          (process-folder-messages! client folder-name folder options context bulk
-                                                                    sequence-numbers summary)
-                                          (finally
-                                            (int/close-folder-for-bulk-read client bulk)
-                                            (when-let [jobs (some-> (:flag-jobs options) deref seq)]
-                                              (try (int/apply-flags client (:connection-id bulk) (vec jobs))
-                                                   (catch Exception e
-                                                     (t/log! {:level :warn :error e} ["Could not set the flags of the re-categorized e-mails in" folder-name]))))))]
-                             (t/log! :info ["Finished parsing" folder-name "-" (:processed result) "new," (:skipped result) "already stored,"
-                                            (:errors result) "failed," (:remaining result) "not examined" (or (:aborted result) "")])
-                             result))))
+        (run-over-folder! (str "Parsing " folder-name) client bulk options summary
+                          (fn []
+                            ;; Iterate sequence numbers high -> low. When move? is enabled a processed message is moved
+                            ;; out and expunged, which shifts the sequence numbers of all HIGHER messages down by one.
+                            ;; Going downward means the numbers we have not processed yet are never affected, so no
+                            ;; message is skipped or referenced after it moved. (Sequence numbers are 1-based.)
+                            (let [result (process-folder-messages! client folder-name folder options context connection-id
+                                                                   sequence-numbers summary)]
+                              (t/log! :info ["Finished parsing" folder-name "-" (:processed result) "new," (:skipped result) "already stored,"
+                                             (:errors result) "failed," (:remaining result) "not examined" (or (:aborted result) "")])
+                              result))
+                          (fn []
+                            (when-let [jobs (some-> (:flag-jobs options) deref seq)]
+                              (try (int/apply-flags client connection-id (vec jobs))
+                                   (catch Exception e
+                                     (t/log! {:level :warn :error e} ["Could not set the flags of the re-categorized e-mails in" folder-name])))))))
       (do
         (int/close-folder-for-bulk-read client bulk)
         (t/log! :info [(if since-days
                          (str "No emails were received in " folder-name " within the last " since-days " day(s). Doing nothing.")
                          "There are no emails in the folder. Doing nothing.")])
-        (on-complete summary)))
+        (when-let [on-complete (:on-complete options)] (on-complete summary))))
     message-count))
