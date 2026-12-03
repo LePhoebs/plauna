@@ -47,11 +47,6 @@
         (str "===== DEADLOCK DETECTED (" (alength ids) " threads involved) =====\n"
              (str/join "\n" (map format-thread-info infos)))))))
 
-(defn log-thread-dump!
-  "Log a full thread dump at :warn. reason is a short string describing why it was taken."
-  [reason]
-  (t/log! :warn (str "Thread dump (" reason "):\n" (thread-dump-string))))
-
 (defonce ^:private watchdog (atom nil))
 
 (defn start-watchdog!

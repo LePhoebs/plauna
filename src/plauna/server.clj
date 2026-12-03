@@ -168,6 +168,17 @@
    :headers {"Content-Type" "text/html; charset=UTF-8"}
    :body    body})
 
+(defn- text-response [status body]
+  {:status status :headers {"Content-Type" "text/plain; charset=UTF-8"} :body body})
+
+(defn- json-response
+  "A JSON answer for the page's scripts; never cached, it reports a state that keeps changing."
+  ([value] (json-response 200 value))
+  ([status value]
+   {:status status
+    :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
+    :body (generate-string value)}))
+
 (defn safe-redirect-path
   "Only allow same-origin, relative redirect targets (a single leading slash, not \"//host\" or a scheme).
    Anything else (an absolute URL, protocol-relative URL, or nil) falls back to `default`, preventing an
@@ -421,7 +432,24 @@
 (defn- training-tokens-for [emails]
   (cached-classification-tokens emails #(swap! training-progress update :tokens-computed (fnil + 0) %)))
 
-(def ^:private training-page-size 200)
+(def ^:private page-size
+  "E-mails a training or scoring run reads at once."
+  200)
+
+(defn- each-email-page!
+  "Call f with every page of the e-mails (without bodies) matching where, in message id order. Pages go
+   by message id (keyset): an e-mail that changes while the run reads cannot shift later e-mails past
+   an OFFSET, and e-mails arriving meanwhile do not shift the pages."
+  [where f]
+  (loop [after nil]
+    (let [emails (db/fetch-data {:entity :enriched-email :with-bodies false}
+                                {:where (if after [:and where [:> :headers.message-id after]] where)
+                                 :order-by [[:headers.message-id :asc]]
+                                 :limit page-size})]
+      (when (seq emails)
+        (f emails)
+        (when (= page-size (count emails))
+          (recur (-> emails last :header :message-id)))))))
 
 (defn write-all-categorized-emails-to-training-files []
   (files/delete-training-files)
@@ -429,27 +457,16 @@
     (report-training-progress! {:phase :collecting :emails-written 0 :tokens-computed 0
                                 :emails-total (categorized-email-count languages)
                                 :training-languages (vec languages)})
-    (doseq [language languages
-            ;; Bodies are not loaded with the page: cached tokens make them unnecessary for most e-mails.
-            :let [entity-query {:entity :enriched-email :with-bodies false}
-                  where [:and [:<> :category nil] [:= :language language]]
-                  write-func (fn [emails]
-                               (let [tokens (training-tokens-for emails)
-                                     lines (analysis/format-training-lines
-                                            (map (fn [email] [(-> email :metadata :category-id) (get tokens (-> email :header :message-id))]) emails))]
-                                 (when (seq lines)
-                                   (files/write-to-training-file language lines)))
-                               (swap! training-progress update :emails-written (fnil + 0) (count emails)))]]
-      ;; Keyset pages by message id (like the scoring job): an e-mail that loses its category while
-      ;; the run reads cannot shift later e-mails past an OFFSET, and no page counts the total again.
-      (loop [after nil]
-        (let [emails (db/fetch-data entity-query {:where (if after [:and where [:> :headers.message-id after]] where)
-                                                  :order-by [[:headers.message-id :asc]]
-                                                  :limit training-page-size})]
-          (when (seq emails)
-            (write-func emails)
-            (when (= training-page-size (count emails))
-              (recur (-> emails last :header :message-id)))))))))
+    ;; Bodies are not loaded with the page: cached tokens make them unnecessary for most e-mails.
+    (doseq [language languages]
+      (each-email-page! [:and [:<> :category nil] [:= :language language]]
+                        (fn [emails]
+                          (let [tokens (training-tokens-for emails)
+                                lines (analysis/format-training-lines
+                                       (map (fn [email] [(-> email :metadata :category-id) (get tokens (-> email :header :message-id))]) emails))]
+                            (when (seq lines)
+                              (files/write-to-training-file language lines)))
+                          (swap! training-progress update :emails-written (fnil + 0) (count emails)))))))
 
 (defn- category-label-name
   "Human-readable name for a training label (a category id)."
@@ -625,29 +642,19 @@
                                (not stored?) (update :failed (fnil + 0) (count emails))))
     (if stored? scored 0)))
 
-(def ^:private scoring-page-size 200)
-
 (defn score-all-emails!
   "Replace the stored model scores with those of the current models for every e-mail with a detected
-   language, page by page: until the run is over, the other e-mails keep their previous scores. Pages go
-   by message id (keyset), so e-mails arriving meanwhile do not shift the pages. Records when it
-   finished and with which model, for the Model page; returns how many e-mails got scores."
+   language, page by page (see each-email-page!): until the run is over, the other e-mails keep their
+   previous scores. Records when it finished and with which model, for the Model page; returns how many
+   e-mails got scores."
   []
   (let [model (p/categorization-model)
         trained-at (some-> (p/last-successful-training-at) str)
-        entity-query {:entity :enriched-email :with-bodies false}
         where [:<> :language nil]
-        total (:total (db/fetch-data (assoc entity-query :page {:size 1 :page 1}) {:where where}))]
+        total (:total (db/fetch-data {:entity :enriched-email :with-bodies false :page {:size 1 :page 1}} {:where where}))]
     (p/record-model-scores-started!)
     (swap! scoring-progress assoc :total (or total 0))
-    (loop [after nil]
-      (let [emails (db/fetch-data entity-query {:where (if after [:and where [:> :headers.message-id after]] where)
-                                                :order-by [[:headers.message-id :asc]]
-                                                :limit scoring-page-size})]
-        (when (seq emails)
-          (score-page! emails)
-          (when (= scoring-page-size (count emails))
-            (recur (-> emails last :header :message-id))))))
+    (each-email-page! where score-page!)
     (db/delete-unscorable-category-scores!)
     (let [{:keys [scored failed] :or {scored 0 failed 0}} @scoring-progress]
       (p/record-model-scores! (Instant/now) scored model trained-at (zero? failed))
@@ -1355,8 +1362,7 @@
       (t/log! :info ["The server, user or OAuth provider of connection" id "changed: its OAuth tokens were deleted, a new OAuth login is needed."]))))
 
 (def ^:private secret-redirected-response
-  {:status 400 :headers {"Content-Type" "text/plain; charset=UTF-8"}
-   :body "The server or user changed: please enter the password or secret again."})
+  (text-response 400 "The server or user changed: please enter the password or secret again."))
 
 (declare mariadb-port)
 
@@ -1837,12 +1843,12 @@
       ;; Deleted from Plauna while the list was open: there is nothing to update (and writing metadata
       ;; for it would violate its foreign key). 410, not 404 - 404 asks about a missing IMAP message.
       (not (db/email-exists? message-id))
-      {:status 410 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "email-not-stored"}
+      (text-response 410 "email-not-stored")
 
       ;; The category was deleted in another tab while this page was open. Checked before any IMAP move:
       ;; the move would head for a folder named after no category, and the save would fail afterwards.
       (and (some? new-category-id) (nil? @new-category))
-      {:status 409 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "unknown-category"}
+      (text-response 409 "unknown-category")
 
       ;; Clearing the category never needs an IMAP move, but Plauna's flag goes with the category.
       (nil? new-category-id)
@@ -1862,14 +1868,10 @@
         (case (:result process)
           :ok (do (db/update-metadata-category message-id new-category-id 1.0)
                   {:status 204})
-          :not-found {:status 404
-                      :headers {"Content-Type" "text/plain; charset=UTF-8"}
-                      :body "email-not-found"}
+          :not-found (text-response 404 "email-not-found")
           ;; A general move failure is intentionally not overridable through the missing-email
           ;; dialog: the category stays unchanged and the field receives its existing amber signal.
-          {:status 200
-           :headers {"Content-Type" "text/plain; charset=UTF-8"}
-           :body "saved-not-moved"})))))
+          (text-response 200 "saved-not-moved"))))))
 
 (defmacro result-with-messages [markup-call messages-var]
   `(let [messages# (first (swap-vals! ~messages-var (constantly [])))]
@@ -2089,10 +2091,8 @@
      ;; A full thread dump for diagnosing freezes. Also written to the log. Returned as plain text so
      ;; it can be copied directly from the browser.
      (let [dump (diagnostics/thread-dump-string)]
-       (diagnostics/log-thread-dump! "requested via /admin/threads")
-       {:status  200
-        :headers {"Content-Type" "text/plain; charset=UTF-8"}
-        :body    dump}))
+       (t/log! :warn (str "Thread dump (requested via /admin/threads):\n" dump))
+       (text-response 200 dump)))
 
    (comp/GET "/admin/database" {}
      (render-database-page {}))
@@ -2245,10 +2245,8 @@
      (if-let [category (some-> (:id route-params) parse-long db/category-by-id)]
        (let [{:keys [min-percent]} (app/suggestion-parameters {:suggest-category (str (:id category)) :suggest-min (:min params)})
              methods (filterv (set (st/split (str (:methods params)) #",")) app/suggestion-method-order)]
-         {:status 200
-          :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
-          :body (generate-string (app/suggestion-counts context (:id category) min-percent methods))})
-       {:status 404 :headers {"Content-Type" "application/json; charset=UTF-8"} :body "{}"}))
+         (json-response (app/suggestion-counts context (:id category) min-percent methods)))
+       (json-response 404 {})))
 
    (comp/GET "/model" {}
      (success-html-with-body (result-with-messages (markup/model-page (model-page-data)) global-messages)))
@@ -2415,11 +2413,11 @@
        ;; around a code are trimmed (see params->update-request).
        (when-let [category (some-> (:category (:params request)) str st/trim not-empty)]
          (nil? (some-> (parse-long category) db/category-by-id)))
-       (add-to-messages (message :error :msg.unknown-category-nothing-saved))
+       (add-to-messages (message :alert :msg.unknown-category-nothing-saved))
 
        (when-let [language (some-> (:language (:params request)) str st/trim not-empty)]
          (and (not= "n/a" language) (not (files/valid-language-code? language))))
-       (add-to-messages (message :error :msg.invalid-language-nothing-saved (st/trim (str (:language (:params request))))))
+       (add-to-messages (message :alert :msg.invalid-language-nothing-saved (st/trim (str (:language (:params request))))))
 
        (and (some? (:move (:params request))) (seq (:category (:params request)))
               ;; Saving an e-mail the clean-up moved to a holding folder without changing its category
@@ -2462,9 +2460,7 @@
        (success-html-with-body (markup/training-progress-page back))))
 
    (comp/GET "/training/status" _
-     {:status 200
-      :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
-      :body (generate-string (training-status))})
+     (json-response (training-status)))
 
    (comp/GET "/emails" {params :params}
      (let [parse-fn (template->request-parameters emails-template)
@@ -2483,9 +2479,7 @@
      (redirect-to-referer request))
 
    (comp/GET "/model/score/status" _
-     {:status 200
-      :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
-      :body (generate-string (scoring-status))})
+     (json-response (scoring-status)))
 
    ;; Load one checklist when opened, or search beyond its initial options when q is present.
    ;; Declared before /emails/:id, which would otherwise take "filter-options" for a message id.
@@ -2496,9 +2490,7 @@
            options (if (contains? params :q)
                      (app/filter-options context parameters column (:q params))
                      (app/filter-checklist context parameters column))]
-       {:status 200
-        :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
-        :body (generate-string options)}))
+       (json-response options)))
 
    (comp/POST "/admin/connections/:id/folders/move" request
      (let [id (:id (:route-params request))
@@ -2626,9 +2618,7 @@
              {:status 204}))))
 
    (comp/GET "/admin/connections/:id/activity" request
-     {:status 200
-      :headers {"Content-Type" "application/json; charset=UTF-8" "Cache-Control" "no-store"}
-      :body (generate-string (connection-activity (:id (:route-params request))))})
+     (json-response (connection-activity (:id (:route-params request)))))
 
    (comp/POST "/admin/connections/:id/failures/retry" request
      (let [id (:id (:route-params request))
@@ -2677,7 +2667,7 @@
            [problem & problem-args] (app/watched-folder-problem (:folder params) (db/get-categories))]
        (cond
          (some? problem)
-         {:status 400 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body (i18n/t problem problem-args)}
+         (text-response 400 (i18n/t problem problem-args))
 
          (secret-redirected? (:secret params) (:secret existing) server-pairs)
          secret-redirected-response
@@ -2734,16 +2724,13 @@
            (let [provider (db/get-auth-provider (:provider-id session))
                  response (oauth/exchange-code-for-access-token provider (:code params))]
              (db/save-oauth-token (assoc response :connection-id (:connection-id session)))
-             (app/connect-to-client context (:connection-id session))
-             (assoc (redirect "/admin/connections")
-                    :session (dissoc session :oauth-csrf :connection-id :provider-id :provider)))
+             (app/connect-to-client context (:connection-id session)))
            (catch Exception e
-             (t/log! :error e)
-             (assoc (redirect "/admin/connections")
-                    :session (dissoc session :oauth-csrf :connection-id :provider-id :provider))))
-         (do (t/log! :warn "OAuth callback rejected: missing or mismatched CSRF token.")
-             (assoc (redirect "/admin/connections")
-                    :session (dissoc session :oauth-csrf :connection-id :provider-id :provider))))))
+             (t/log! :error e)))
+         (t/log! :warn "OAuth callback rejected: missing or mismatched CSRF token."))
+       ;; Whatever happened, the OAuth state of this login attempt is used up.
+       (assoc (redirect "/admin/connections")
+              :session (dissoc session :oauth-csrf :connection-id :provider-id :provider))))
 
    (route/resources "/")
 
@@ -2757,16 +2744,21 @@
            :let [read-percent  (* 100 (float (/ bytes-read content-length)))]}
           ["Writing" item-count "files. Read" read-percent "% until now. Total length: " content-length]))
 
+(defn- login-page-asset?
+  "The static files the login page needs: styles, icons, banner and web manifest."
+  [^String uri]
+  (or (.startsWith uri "/css/")
+      (.startsWith uri "/favicon")
+      (.startsWith uri "/android-chrome")
+      (= uri "/plauna-banner.png")
+      (= uri "/site.webmanifest")))
+
 (defn- public-path?
   "Paths reachable without authentication: the login endpoint, the OAuth callback, and the static assets the login page needs."
   [^String uri]
   (or (= uri "/login")
       (= uri "/oauth2/callback")
-      (.startsWith uri "/css/")
-      (.startsWith uri "/favicon")
-      (.startsWith uri "/android-chrome")
-      (= uri "/plauna-banner.png")
-      (= uri "/site.webmanifest")))
+      (login-page-asset? uri)))
 
 (def ^:private state-changing-methods #{:post :put :delete :patch})
 
@@ -2862,7 +2854,7 @@
         (let [mode (get-in request [:headers "sec-fetch-mode"])]
           (or (some? (get-in request [:headers "x-plauna-fetch"]))
               (and (some? mode) (not= "navigate" mode))))
-        {:status 401 :headers {"Content-Type" "text/plain; charset=UTF-8"} :body "login-required"}
+        (text-response 401 "login-required")
 
         :else
         (redirect "/login")))))
@@ -2890,13 +2882,7 @@
   (fn [request]
     (let [response (handler request)
           uri (:uri request)]
-      (if (and response
-               (or (.startsWith ^String uri "/css/")
-                   (.startsWith ^String uri "/js/")
-                   (.startsWith ^String uri "/favicon")
-                   (.startsWith ^String uri "/android-chrome")
-                   (= uri "/plauna-banner.png")
-                   (= uri "/site.webmanifest")))
+      (if (and response (or (.startsWith ^String uri "/js/") (login-page-asset? uri)))
         (assoc-in response [:headers "Cache-Control"] "no-cache")
         response))))
 
