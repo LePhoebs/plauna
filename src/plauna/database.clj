@@ -157,6 +157,13 @@
 
 ;; Insert Clauses
 
+(defn- upsert!
+  "Insert rows (maps) into table; for a row whose key exists, overwrite update-cols with its new values."
+  [connectable table rows update-cols]
+  (let [[sql & params] (honey/format {:insert-into table :values rows})
+        sets (string/join ", " (map #(let [c (honey/format-entity %)] (str c " = VALUES(" c ")")) update-cols))]
+    (jdbc/execute! connectable (into [(str sql " ON DUPLICATE KEY UPDATE " sets)] params))))
+
 (defn insert->insert-ignore
   "Turn an INSERT into one that skips rows whose key exists. ON DUPLICATE KEY UPDATE col = col is a
    true no-op, unlike INSERT IGNORE: no other constraint is bypassed, and other errors still propagate."
@@ -291,11 +298,8 @@
   [conn metadata]
   (when (seq metadata)
     (doseq [chunk (partition-all 200 metadata)]
-      (jdbc/execute! conn
-        (into [(str "INSERT INTO metadata (message_id, language, language_confidence) VALUES "
-                    (string/join ", " (repeat (count chunk) "(?, ?, ?)"))
-                    " ON DUPLICATE KEY UPDATE language = VALUES(language), language_confidence = VALUES(language_confidence)")]
-              (mapcat (juxt :message-id :language :language-confidence) chunk))))))
+      (upsert! conn :metadata (map #(select-keys % [:message-id :language :language-confidence]) chunk)
+               [:language :language-confidence]))))
 
 (def batch-size 500)
 
@@ -509,9 +513,11 @@
                    (update-in active [message-id :users] dec))))))))
 
 (defn- update-metadata-on [connectable message_id category cat-confidence language lang-confidence]
-  (jdbc/execute! connectable
-    ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
-     message_id category cat-confidence language lang-confidence]))
+  (let [now (epoch-seconds)]
+    (upsert! connectable :metadata
+             [{:message-id message_id :category category :category-modified now :category-confidence cat-confidence
+               :language language :language-modified now :language-confidence lang-confidence}]
+             [:category :category-modified :category-confidence :language :language-modified :language-confidence])))
 
 (defn- category-changed-on [connectable message-id]
   (jdbc/execute! connectable (honey/format {:update :metadata
@@ -535,14 +541,15 @@
   [message_id category confidence]
   (with-email-category-lock message_id
     (fn []
-      (jdbc/execute! (ds)
-        ["INSERT INTO metadata (message_id, category, category_modified, category_confidence, categorized_at, expired_at, archived_at) VALUES (?, ?, UNIX_TIMESTAMP(), ?, UNIX_TIMESTAMP(), NULL, NULL) ON DUPLICATE KEY UPDATE category = VALUES(category), category_modified = VALUES(category_modified), category_confidence = VALUES(category_confidence), categorized_at = VALUES(categorized_at), expired_at = NULL, archived_at = NULL"
-         message_id category confidence]))))
+      (let [now (epoch-seconds)
+            row {:message-id message_id :category category :category-modified now :category-confidence confidence
+                 :categorized-at now :expired-at nil :archived-at nil}]
+        (upsert! (ds) :metadata [row] (keys (dissoc row :message-id)))))))
 
 (defn update-metadata-language [message_id language confidence]
-  (jdbc/execute! (ds)
-    ["INSERT INTO metadata (message_id, language, language_modified, language_confidence) VALUES (?, ?, UNIX_TIMESTAMP(), ?) ON DUPLICATE KEY UPDATE language = VALUES(language), language_modified = VALUES(language_modified), language_confidence = VALUES(language_confidence)"
-     message_id language confidence]))
+  (upsert! (ds) :metadata
+           [{:message-id message_id :language language :language-modified (epoch-seconds) :language-confidence confidence}]
+           [:language :language-modified :language-confidence]))
 
 (defn update-email-folder
   "Record the IMAP folder a message currently lives in, so later moves can find it regardless of category-to-folder mapping changes."
@@ -592,9 +599,10 @@
 
 (defn save-category-folder-watermark!
   [connection-id folder uid-validity last-uid]
-  (jdbc/execute! (ds)
-    ["INSERT INTO category_folder_watermarks (connection_id, folder, uid_validity, last_uid, updated_at) VALUES (?, ?, ?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE uid_validity = VALUES(uid_validity), last_uid = VALUES(last_uid), updated_at = VALUES(updated_at)"
-     connection-id folder uid-validity last-uid]))
+  (upsert! (ds) :category-folder-watermarks
+           [{:connection-id connection-id :folder folder :uid-validity uid-validity :last-uid last-uid
+             :updated-at (epoch-seconds)}]
+           [:uid-validity :last-uid :updated-at]))
 
 (defn categorized-message-ids-in-folder
   "The Message-IDs of stored, categorized e-mails whose recorded location is the folder of the connection."
@@ -1256,9 +1264,7 @@
   (jdbc/execute! (ds) (honey/format honeysql-query) builder-function-kebab))
 
 (defn update-preference [preference value]
-  (jdbc/execute! (ds)
-    ["INSERT INTO preferences (preference, value) VALUES (?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)"
-     (name preference) value]))
+  (upsert! (ds) :preferences [{:preference (name preference) :value value}] [:value]))
 
 (defn fetch-preference [preference]
   (let [result (jdbc/execute-one! (ds)
