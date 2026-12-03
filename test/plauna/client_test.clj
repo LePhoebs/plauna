@@ -260,23 +260,6 @@
           "The actual move is delegated without opening a folder on the monitored Store")))
   "Recategorization resolves names from the live connection but performs the move on a dedicated Store")
 
-(deftest unexpected-store-close-is-recognised-only-for-the-live-store
-  (let [store (Object.)
-        other-store (Object.)
-        connection-data (->ConnectionData {:id "listener-test"} store nil nil nil)
-        intentional #'client/intentional-closes]
-    (try
-      (swap! client/connections assoc "listener-test" connection-data)
-      (swap! @intentional disj "listener-test")
-      (is (true? (client/unexpected-store-close? "listener-test" store)) "The live store closing without a request is a dropped connection")
-      (is (false? (client/unexpected-store-close? "listener-test" other-store)) "A stale store replaced by a reconnect is ignored")
-      (is (false? (client/unexpected-store-close? "unknown" store)) "A deleted connection has nothing to recover")
-      (swap! @intentional conj "listener-test")
-      (is (false? (client/unexpected-store-close? "listener-test" store)) "A user-requested disconnect is not a dropped connection")
-      (finally
-        (swap! client/connections dissoc "listener-test")
-        (swap! @intentional disj "listener-test")))))
-
 (defn- mime-message [^String raw]
   (MimeMessage. (Session/getInstance (Properties.)) (ByteArrayInputStream. (.getBytes raw "UTF-8"))))
 
@@ -490,7 +473,7 @@
                                                            (listed-folder "Trash" [])])))))
 
 (deftest the-flag-changes-only-after-a-successful-move
-  (let [move! @#'client/move-message-between-open-folders!
+  (let [move-on-store! @#'client/move-on-store!
         flagged (atom [])
         source (folder-finding [(message-flagged true)])
         target (folder-finding [(message-flagged true)])]
@@ -500,10 +483,10 @@
                   db/update-email-connection (fn [& _] nil)
                   db/email-location (fn [_] nil)]
       (with-redefs [client/move-found-messages! (fn [& _] false)]
-        (is (false? (move! "c1" source target "INBOX" "Work" "<m@x>" :clear)))
+        (is (false? (move-on-store! "c1" {"INBOX" source "Work" target} (constantly true) "INBOX" "Work" "<m@x>" :clear)))
         (is (= [] @flagged) "A failed move keeps the old flag, matching the unchanged category"))
       (with-redefs [client/move-found-messages! (fn [& _] true)]
-        (is (true? (move! "c1" source target "INBOX" "Work" "<m@x>" "green")))
+        (is (true? (move-on-store! "c1" {"INBOX" source "Work" target} (constantly true) "INBOX" "Work" "<m@x>" "green")))
         (is (= [[:target "green"]] @flagged) "The flag is set on the moved e-mail in the target folder")))))
 
 (deftest saving-without-a-category-change-leaves-the-flag-alone

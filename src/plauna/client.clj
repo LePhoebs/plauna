@@ -17,7 +17,7 @@
    (jakarta.mail.internet InternetAddress MailDateFormat MimeBodyPart MimeMessage MimePart MimeUtility)
    (java.io InputStream IOException)
    (org.eclipse.angus.mail.imap IMAPFolder IMAPMessage)
-   (jakarta.mail.event ConnectionAdapter ConnectionEvent MessageCountAdapter MessageCountEvent MessageCountListener)
+   (jakarta.mail.event MessageCountAdapter MessageCountEvent MessageCountListener)
    (jakarta.mail.search ComparisonTerm MessageIDTerm ReceivedDateTerm)
    (java.lang AutoCloseable)
    (java.time LocalDate ZoneId)
@@ -102,20 +102,17 @@
   (.getStore ^Session (config->session connection-config) "imap"))
 
 (defn login
-  ([connection-config ^Store store]
+  "Log store in to the account, by default a new Store apart from the IDLE monitor's (the caller closes
+   it). An OAuth connection refreshes its access token first (see refresh-access-token)."
+  (^Store [connection-config ^Store store]
    (if (oauth2? connection-config)
-     (let [tokens (db/get-oauth-tokens (:id connection-config))]
-       (.connect store (:host connection-config) (:user connection-config) (:access-token tokens)))
+     (do (refresh-access-token connection-config)
+         (.connect store (:host connection-config) (:user connection-config)
+                   (:access-token (db/get-oauth-tokens (:id connection-config)))))
      (.connect store (:host connection-config) (:user connection-config) (:secret connection-config)))
    store)
-  ([connection-config]
+  (^Store [connection-config]
    (login connection-config (connection-config->store connection-config))))
-
-(defn- dedicated-login
-  "A new, logged-in Store of the connection, apart from the IDLE monitor's; the caller closes it."
-  ^Store [connection-config]
-  (when (oauth2? connection-config) (refresh-access-token connection-config))
-  (login connection-config))
 
 (def ^:private separators
   ;; Store -> its folder hierarchy separator. It never changes for a server, and asking costs a LIST
@@ -817,26 +814,6 @@
   []
   (reset! disconnected-cache nil))
 
-(defn- move-message-between-open-folders!
-  "Search message-id in source-folder and move it to target-folder; both folders are already open on
-   the same Store. Records the new location. flag (see plauna.core.flags/flag-change) is applied only after a successful
-   move, in the target folder: a failed move leaves the e-mail, its category and its flag unchanged.
-   Returns true, :not-found, or false when the move did not complete."
-  [connection-id ^IMAPFolder source-folder ^IMAPFolder target-folder ^String source-folder-name ^String target-folder-name message-id flag]
-  (let [found-messages (find-by-message-id source-folder message-id)]
-    (t/log! :debug ["Found" (count found-messages) "messages when searched for the message-id:" message-id])
-    (if (some? (seq found-messages))
-      (do
-        (t/log! :debug ["Moving e-mail from" source-folder-name "to" target-folder-name "using a dedicated IMAP connection"])
-        (if (move-found-messages! source-folder target-folder found-messages)
-          (do (db/update-email-folder message-id target-folder-name)
-              (db/update-email-connection message-id connection-id)
-              (flag-by-id-quietly! target-folder message-id flag)
-              true)
-          false))
-      (do (t/log! :info ["No messages found in" source-folder-name "for" message-id])
-          :not-found))))
-
 (def max-open-folders
   "Folders a dedicated Store keeps open at once. Each open folder holds its own IMAP connection, and
    servers allow only a few per user (Dovecot 10 by default, IDLE monitor included); the least
@@ -850,7 +827,7 @@
    folder is closed afterwards WITHOUT expunging, and so is the Store; the IDLE monitor's Store is
    never touched."
   [connection-config f]
-  (with-open [^Store store (dedicated-login connection-config)]
+  (with-open [^Store store (login connection-config)]
     (let [open-folders (atom {})
           ;; Folder names, least recently used first.
           recency (atom [])
@@ -875,29 +852,51 @@
           (doseq [folder (vals @open-folders)]
             (attempt-close-step! "closing a folder of a dedicated connection" #(close-folder-without-expunge! folder))))))))
 
+(defn- move-on-store!
+  "Move message-id from source-folder-name into target-folder-name over a dedicated Store (see
+   with-dedicated-store) and record its new folder and account. flag (see plauna.core.flags/flag-change)
+   is set afterwards, in the target folder: a failed move leaves the e-mail, its category and its flag
+   unchanged. The e-mail is looked for first - a recategorization tries every account in turn, and one
+   that does not hold it must not get the category's folder created by (target-exists? name). Returns
+   true, :not-found or false when the move did not complete."
+  [connection-id folder-named target-exists? source-folder-name target-folder-name message-id flag]
+  (let [^IMAPFolder source-folder (folder-named source-folder-name)
+        found (find-by-message-id source-folder message-id)]
+    (cond
+      (empty? found)
+      (do (t/log! :info ["No messages found in" source-folder-name "for" message-id])
+          :not-found)
+
+      ;; A custom destination may never have been created on this account (it was offline when the
+      ;; category was saved) or was deleted since; the incoming path creates it the same way.
+      (not (target-exists? target-folder-name))
+      (do (t/log! :warn ["The target folder" target-folder-name "does not exist and could not be created."])
+          false)
+
+      :else
+      (let [^IMAPFolder target-folder (folder-named target-folder-name)]
+        (t/log! :debug ["Moving" message-id "from" source-folder-name "to" target-folder-name "over a dedicated IMAP connection"])
+        (if (move-found-messages! source-folder target-folder found)
+          (do (db/update-email-folder message-id target-folder-name)
+              (db/update-email-connection message-id connection-id)
+              (flag-by-id-quietly! target-folder message-id flag)
+              true)
+          false)))))
+
+(defn- folder-creator
+  "(target-exists? name) for move-on-store!: true when the folder exists on store, created if need be."
+  [^Store store]
+  (fn [folder-name] (ensure-folder-exists! (.getFolder store ^String folder-name))))
+
 (defn move-message-on-dedicated-store!
-  "Move message-id between two folders using a short-lived Store that is independent of IdleManager
-   (see with-dedicated-store: nothing is expunged when the folders close)."
+  "Move message-id between two folders over a short-lived Store that is independent of the IDLE monitor
+   (see move-on-store!; nothing is expunged when the folders close)."
   [connection-config source-folder-name target-folder-name message-id flag]
   (try
     (with-dedicated-store connection-config
       (fn [^Store store folder-named _]
-        (let [^IMAPFolder source-folder (folder-named source-folder-name)]
-          (cond
-            ;; Look for the e-mail first: a recategorization tries every account in turn, and one that
-            ;; does not hold the e-mail must not get the category's folder created.
-            (empty? (find-by-message-id source-folder message-id))
-            (do (t/log! :info ["No messages found in" source-folder-name "for" message-id])
-                :not-found)
-
-            ;; A custom destination may never have been created on this account (it was offline when the
-            ;; category was saved) or was deleted since; the incoming path creates it the same way.
-            (not (ensure-folder-exists! (.getFolder store ^String target-folder-name)))
-            (do (t/log! :warn ["The target folder" target-folder-name "does not exist and could not be created."]) false)
-
-            :else
-            (move-message-between-open-folders! (:id connection-config) source-folder (folder-named target-folder-name)
-                                                source-folder-name target-folder-name message-id flag)))))
+        (move-on-store! (:id connection-config) folder-named (folder-creator store)
+                        source-folder-name target-folder-name message-id flag)))
     (catch FolderNotFoundException e
       (t/log! {:level :info :error e} ["The source folder" source-folder-name "of" message-id "does not exist any more."])
       :not-found)
@@ -906,18 +905,12 @@
       false)))
 
 (defn- resolve-move-folders
-  "[source-folder-name target-folder-name] for moving message-id into category target-name on the
-   connection. The recorded folder is the source; without one the e-mail predates folder tracking and
-   lives under the DEFAULT folder of source-name, never a (newer, possibly-changed) custom destination."
-  ([^ConnectionData connection-data recorded-folder ^String source-name ^String target-name]
-   (let [^Store store (:store connection-data)
-         monitored (-> connection-data :config :folder)]
-     (resolve-move-folders recorded-folder source-name target-name
-                           #(inbox-or-default-category-folder-name store % monitored)
-                           #(inbox-or-category-folder-name store % monitored))))
-  ([recorded-folder ^String source-name ^String target-name default-folder-of category-folder-of]
-   [(if (s/blank? recorded-folder) (default-folder-of source-name) recorded-folder)
-    (category-folder-of target-name)]))
+  "[source-folder-name target-folder-name] for moving an e-mail of category source-name into category
+   target-name. The recorded folder is the source; without one the e-mail predates folder tracking and
+   lives under the DEFAULT folder of source-name, never a (newer, possibly changed) custom destination."
+  [recorded-folder ^String source-name ^String target-name default-folder-of category-folder-of]
+  [(if (s/blank? recorded-folder) (default-folder-of source-name) recorded-folder)
+   (category-folder-of target-name)])
 
 (defn- record-in-place!
   "Nothing moves, but record the resolved location so a previously-unrecorded (legacy) e-mail gets a
@@ -930,35 +923,46 @@
     (do (t/log! :warn ["The e-mail" message-id "is not stored; nothing was recorded."])
         false)))
 
+(defn- stay-in-place!
+  "The e-mail already is in folder-name, where it belongs: record that. One recorded on another account
+   (offline, so this one is tried next) is only recorded here when (holds?) says this account has it:
+   recorded blindly, the clean-up and the flags would look for it on an account without it, or act on
+   another copy. Returns :in-place, :not-found, or false when that could not be told or recorded."
+  [connection-id message-id location folder-name holds?]
+  (let [recorded-account (:connection-id location)]
+    (case (if (or (nil? recorded-account) (= connection-id recorded-account)) true (holds?))
+      true (if (record-in-place! connection-id message-id folder-name) :in-place false)
+      false :not-found
+      false)))
+
 (declare apply-flags! email-in-folder?)
 
 (defn move-messages-by-id-between-category-folders
-  "Return true if the message could be moved, :not-found if its source folder was searched but no
-   matching message exists, and false for other failures (for example a disconnected store). The
-   message's flag follows the new category (see plauna.core.flags/flag-change)."
+  "Move one stored e-mail from category source-name into the folder of category target-name. Returns
+   true when it moved or already is there, :not-found when its source folder was searched but holds no
+   such message, and false for other failures (for example a disconnected store). Its flag follows the
+   new category (see plauna.core.flags/flag-change)."
   [^String id message-id ^String source-name ^String target-name _context]
   (let [^ConnectionData connection-data (connection-data-from-id id)]
     (if (and (some? connection-data) (connected? connection-data))
       (let [location (db/email-location message-id)
-            [source-folder-name target-folder-name] (resolve-move-folders connection-data (:folder location) source-name target-name)
+            ;; Resolved on the monitor's Store: its folder separator is known after the first time, and an
+            ;; e-mail that stays where it is needs no login of its own.
+            ^Store store (:store connection-data)
+            monitored (-> connection-data :config :folder)
+            [source-folder-name target-folder-name] (resolve-move-folders (:folder location) source-name target-name
+                                                                          #(inbox-or-default-category-folder-name store % monitored)
+                                                                          #(inbox-or-category-folder-name store % monitored))
             ;; Saving an e-mail without changing its category must not re-flag one the user unflagged
             ;; to keep it.
             flag (when (not= source-name target-name)
                    (flags/flag-change (category-flag-color source-name) (category-flag-color target-name)))]
         (if (same-folder-name? source-folder-name target-folder-name)
-          ;; Nothing moves. An e-mail recorded on another account (offline, so this one is tried next)
-          ;; is only recorded here when this account really holds it: recorded blindly, the clean-up
-          ;; and the flags would look for it on an account without it, or act on another copy.
-          (let [recorded-account (:connection-id location)
-                here? (if (or (nil? recorded-account) (= id recorded-account))
-                        true
-                        (email-in-folder? id target-folder-name message-id))]
-            (cond
-              (true? here?) (do (when (some? flag)
-                                  (apply-flags! id [{:message-id message-id :folder target-folder-name :flag flag}]))
-                                (record-in-place! id message-id target-folder-name))
-              (false? here?) :not-found
-              :else false))
+          (let [result (stay-in-place! id message-id location target-folder-name
+                                       #(email-in-folder? id target-folder-name message-id))]
+            (when (and (= :in-place result) (some? flag))
+              (apply-flags! id [{:message-id message-id :folder target-folder-name :flag flag}]))
+            (if (= :in-place result) true result))
           ;; Never open move folders on the Store used by IdleManager. Closing either folder after the
           ;; move could otherwise close the monitored INBOX and create a gap in real-time delivery.
           (move-message-on-dedicated-store! (:config connection-data) source-folder-name target-folder-name message-id flag)))
@@ -980,12 +984,12 @@
             flag-color-of (memoize category-flag-color)]
         (with-dedicated-store (:config connection-data)
           (fn [^Store store folder-named _]
-            (let [target-exists? (memoize (fn [folder-name] (ensure-folder-exists! (.getFolder store ^String folder-name))))
+            (let [target-exists? (memoize (folder-creator store))
                   ;; A deleted source folder is tried once, not again for every e-mail recorded in it.
                   missing-folders (volatile! #{})
                   monitored (-> connection-data :config :folder)
-                  ;; Folder names are resolved on this dedicated Store, once per category: resolving them
-                  ;; costs a LIST per call, and the IDLE monitor's Store must not carry a batch's traffic.
+                  ;; Folder names are resolved once per category, on this Store: the IDLE monitor's Store
+                  ;; must not carry a batch's traffic.
                   default-folder-of (memoize #(inbox-or-default-category-folder-name store % monitored))
                   category-folder-of (memoize #(inbox-or-category-folder-name store % monitored))]
               (mapv (fn [{:keys [message-id category]}]
@@ -997,32 +1001,20 @@
                             (if (:placed? location)
                               :in-place
                               (try
-                                (let [[source-folder-name target-folder-name] (resolve-move-folders (:folder location) category category default-folder-of category-folder-of)
-                                      flag (flag-color-of category)]
+                                (let [[source-folder-name target-folder-name] (resolve-move-folders (:folder location) category category default-folder-of category-folder-of)]
                                   (cond
                                     ;; Already where it belongs: neither moved nor flagged. Its flag is the
                                     ;; user's business by now - they may have taken it away to keep the e-mail.
-                                    ;; An e-mail recorded on another account is only recorded here when this
-                                    ;; account holds it (see move-messages-by-id-between-category-folders).
                                     (same-folder-name? source-folder-name target-folder-name)
-                                    (let [recorded-account (:connection-id location)]
-                                      (cond
-                                        (and (some? recorded-account) (not= id recorded-account)
-                                             (empty? (find-by-message-id (folder-named target-folder-name) message-id)))
-                                        :not-found
-
-                                        (record-in-place! id message-id target-folder-name) :in-place
-                                        :else false))
+                                    (stay-in-place! id message-id location target-folder-name
+                                                    #(boolean (seq (find-by-message-id (folder-named target-folder-name) message-id))))
 
                                     (contains? @missing-folders source-folder-name)
                                     :not-found
 
-                                    (not (target-exists? target-folder-name))
-                                    false
-
                                     :else
-                                    (move-message-between-open-folders! id (folder-named source-folder-name) (folder-named target-folder-name)
-                                                                        source-folder-name target-folder-name message-id flag)))
+                                    (move-on-store! id folder-named target-exists? source-folder-name target-folder-name
+                                                    message-id (flag-color-of category))))
                                 ;; The recorded source folder was deleted in the mail client meanwhile.
                                 (catch FolderNotFoundException e
                                   (when-let [^Folder missing (.getFolder e)]
@@ -1335,68 +1327,6 @@
 
 ;; Public Interface
 
-(declare restore-connection-if-needed!)
-
-(defonce ^:private intentional-closes
-  ;; Ids whose store was closed on purpose (disconnect, delete). JavaMail delivers connection events
-  ;; asynchronously, so the CLOSED event of an intentional close arrives after the close call has
-  ;; returned; the id stays in this set until the account is connected again.
-  (atom #{}))
-
-(defonce ^:private recoveries-in-progress (atom #{}))
-
-(def store-close-recovery-delay-seconds
-  "Grace period between an unexpected store close and the reconnect attempt, so the store has finished
-   its own cleanup and a short network blip can settle."
-  3)
-
-(defn unexpected-store-close?
-  "True when a CLOSED/DISCONNECTED event from store belongs to the currently registered connection
-   for id and nobody asked for that close. Events from a store that has since been replaced by a
-   reconnect are ignored by identity."
-  [id store]
-  (let [connection-data (connection-data-from-id id)]
-    (boolean (and (some? connection-data)
-                  (identical? store (:store connection-data))
-                  (not (contains? @intentional-closes id))))))
-
-(defn- recover-dropped-connection!
-  "Schedule the same repair the periodic health check performs, but right away (after a short grace
-   period) instead of waiting for the next interval. At most one recovery runs per connection."
-  [id context]
-  (let [[before _] (swap-vals! recoveries-in-progress conj id)]
-    (when-not (contains? before id)
-      (t/log! :warn ["The IMAP store of connection" id "closed unexpectedly. Reconnecting in" store-close-recovery-delay-seconds "seconds."])
-      (try
-        ;; The scheduler only times the grace period; the blocking reconnect runs on its own thread so
-        ;; several recoveries never starve the other connections' health checks on the small pool.
-        (.schedule ^ScheduledExecutorService executor-service
-                   ^Runnable (fn []
-                               (async/thread
-                                 (try
-                                   (when-let [connection-data (connection-data-from-id id)]
-                                     (when-not (contains? @intentional-closes id)
-                                       (restore-connection-if-needed! connection-data context)))
-                                   (catch Exception e
-                                     (t/log! {:level :error :error e} ["Recovering connection" id "after an unexpected store close failed."]))
-                                   (finally (swap! recoveries-in-progress disj id)))))
-                   (long store-close-recovery-delay-seconds) TimeUnit/SECONDS)
-        (catch java.util.concurrent.RejectedExecutionException _
-          ;; Shutting down: the executor is gone and so is the need to recover.
-          (swap! recoveries-in-progress disj id))))))
-
-(defn- store-connection-listener
-  "React to the server dropping the store without waiting for the next health check. An unexpected
-   drop surfaces as CLOSED (IMAPStore's cleanup) or DISCONNECTED; both are handled the same way."
-  [id context]
-  (proxy [ConnectionAdapter] []
-    (disconnected [^ConnectionEvent event]
-      (when (unexpected-store-close? id (.getSource event))
-        (recover-dropped-connection! id context)))
-    (closed [^ConnectionEvent event]
-      (when (unexpected-store-close? id (.getSource event))
-        (recover-dropped-connection! id context)))))
-
 (defonce ^:private idle-executor
   ;; Shared by every connection's IdleManager, which only uses it to run its selector loop. One pool
   ;; instead of one per connect avoids leaking a thread pool on every (re)connect; daemon threads never
@@ -1417,11 +1347,7 @@
             idle-manager (new-idle-manager connection-config)
             listener (message-count-listener id folder folder-name-to-monitor context)
             connection-data (->ConnectionData connection-config store folder idle-manager listener)]
-        (.addConnectionListener ^Store store (store-connection-listener id context))
-        ;; Registering may close a previous registration of this id (marking that close as intentional),
-        ;; so only afterwards is the fresh, deliberately opened store cleared of earlier intentional closes.
         (add-to-connections connection-data)
-        (swap! intentional-closes disj id)
         connection-data)
       (catch Exception e
         ;; Opening the monitored folder failed: do not leak the connected store.
@@ -1578,7 +1504,7 @@
   [^ConnectionData connection-data {:keys [db] :as context}]
   (let [config (:config connection-data)
         id (:id config)]
-    (with-open [^Store store (dedicated-login config)]
+    (with-open [^Store store (login config)]
       (let [separator (folder-separator store)
             all-folders (category-folders separator (int/fetch-categories db) (:folder config))
             ;; A category may file its e-mails into the trash, but the clean-up moves every expired
@@ -1650,10 +1576,6 @@
     connection-data))
 
 (defn disconnect [^AutoCloseable connection-data]
-  ;; Mark the close as intentional BEFORE closing: the store's CLOSED event is delivered
-  ;; asynchronously and must not be mistaken for a dropped connection.
-  (when-let [id (get-in connection-data [:config :id])]
-    (swap! intentional-closes conj id))
   (try (.close connection-data)
        (finally (forget-disconnected-cache!))))
 
@@ -1667,10 +1589,7 @@
       (disconnect connection-data)
       (catch Exception e
         (t/log! {:level :warn :error e} ["Error while closing connection" id "before removing it from the registry."])))
-    (swap! connections dissoc id)
-    ;; Nothing is registered under this id any more, so the store listener ignores its CLOSED event by
-    ;; itself; the marker would otherwise outlive the connection.
-    (swap! intentional-closes disj id)))
+    (swap! connections dissoc id)))
 
 (defn disconnect-all
   "Close every registered connection. One connection that fails to close must not keep the others open."
@@ -1695,7 +1614,6 @@
 (defn reconnect [^ConnectionData connection-data]
   (try
     (t/log! :info ["Trying to reconnect to" (-> connection-data .config :host) "as" (-> connection-data .config :user)])
-    (when (oauth2? (.config connection-data)) (refresh-access-token (.config connection-data)))
     (login (.config connection-data) (.store connection-data))
     (catch AuthenticationFailedException e (t/log! :error e))))
 
@@ -1734,9 +1652,9 @@
   connection-data)
 
 (defn restore-connection-if-needed!
-  "Reconnect a dropped store, back-fill mail missed meanwhile, reopen the monitored folder and resume
-   IDLE. Shared by the periodic health check and the store's connection listener; the two are
-   serialized per connection so a drop is never repaired twice at once."
+  "The periodic health check: reconnect a dropped store, back-fill mail missed meanwhile, reopen the
+   monitored folder and resume IDLE. Runs under the Store's lock, so a check of a replaced schedule that
+   is still running never repairs the same drop at the same time."
   [^ConnectionData connection-data context]
   ;; The lock is the Store, not the record: replacing the IdleManager (ensure-idle-manager!) creates a
   ;; new record for the same store, and the health check's closure still holds the old one.
@@ -1790,7 +1708,7 @@
    Bulk reading and the IDLE monitor therefore never share a connection or folder object, which
    avoids deadlocking the monitored folder's IDLE. Returns a handle to close with close-folder-for-bulk-read."
   [connection-data folder-name]
-  (let [^Store store (dedicated-login (:config connection-data))]
+  (let [^Store store (login (:config connection-data))]
     (try
       (let [^IMAPFolder folder (open-folder-in-store store folder-name)]
         {:store store
@@ -1848,7 +1766,6 @@
           ordered-connections)))
 
 (defn connect [connection-config context]
-  (when (oauth2? connection-config) (refresh-access-token connection-config))
   (let [connection-data (-> (construct-connection-data connection-config context)
                             (start-monitoring context)
                             (schedule-health-checks context)
