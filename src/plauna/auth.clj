@@ -235,14 +235,6 @@
     (boolean (and (not (str/blank? nonce)) (not (str/blank? mac))
                   (constant-time-string= (device-mac nonce) mac)))))
 
-(defn record-login-failure!
-  "Count a failure of client (used by tests; claim-login-attempt! counts real attempts)."
-  [client]
-  (let [now (System/currentTimeMillis)]
-    (swap! login-throttle #(-> %
-                               (update-in [:clients client] failure-after now)
-                               (update :global failure-after now)))))
-
 (defn record-login-success!
   "A correct password: clear the client's pause and take its claimed attempt back out of the shared
    count. The shared count is not cleared - other clients may still be guessing."
@@ -256,13 +248,6 @@
   "Forget every failure (tests)."
   []
   (reset! login-throttle {:clients {} :global {:count 0 :last-failure 0}}))
-
-(defn login-delay-millis
-  "The pause the client's recent failures impose on its next login attempt: nothing after a clean
-   history, then growing with each failure in the window (250 ms, 1 s, 2.25 s ... capped at 5 s). This is
-   a brake, not a lockout: a guessing script is held to a few attempts per minute."
-  [client]
-  (delay-millis (get-in @login-throttle [:clients client]) (System/currentTimeMillis)))
 
 (defn- wait-for [client known-device? {:keys [clients global]} now]
   (max (long (wait-remaining-millis (get clients client) now))

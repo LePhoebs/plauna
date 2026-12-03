@@ -152,7 +152,6 @@
       (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] "naive-bayes"))]
         (with-open [os (io/output-stream model-file)]
           (analysis/serialize-and-write-model! (:model trained) os)))
-      (analysis/forget-cached-models!)
       (let [first-load (analysis/categorizer-for model-file)]
         (is (identical? first-load (analysis/categorizer-for model-file))
             "The deserialized model is reused for the next e-mail instead of being read from disk again")
@@ -161,7 +160,6 @@
         (is (not (identical? first-load (analysis/categorizer-for model-file)))
             "A replaced model file (new stamp) is loaded afresh"))
       (finally
-        (analysis/forget-cached-models!)
         (io/delete-file training-file true)
         (io/delete-file model-file true))))
   "Categorizing thousands of e-mails deserializes each model once, not once per e-mail")
@@ -194,7 +192,6 @@
       (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] "naive-bayes"))]
         (with-open [os (io/output-stream model-file)]
           (analysis/serialize-and-write-model! (:model trained) os)))
-      (analysis/forget-cached-models!)
       (with-redefs [plauna.preferences/categorization-threshold (constantly 1.0)]
         (let [tokens ["sender-domain:shop.example" "subject:invoice" "body:payment"]
               scores (analysis/category-scores-for-tokens tokens model-file)]
@@ -206,7 +203,6 @@
       (is (= [] (analysis/category-scores-for-tokens [] model-file)))
       (is (= [] (analysis/category-scores-for-tokens ["x"] (java.io.File. "/nonexistent/model.bin"))))
       (finally
-        (analysis/forget-cached-models!)
         (io/delete-file training-file true)
         (io/delete-file model-file true)))))
 

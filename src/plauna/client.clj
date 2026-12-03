@@ -1606,11 +1606,6 @@
 
 (defonce ^:private category-folder-scans-running (atom #{}))
 
-(defn category-folder-scan-running?
-  "True while a category folder scan of any connection is running."
-  []
-  (boolean (seq @category-folder-scans-running)))
-
 (defn- run-category-folder-scan!
   "Scan the category folders of the connection registered under id on its own thread, unless a scan
    of it is still running. Does nothing while the connection is down: the scan picks up the moves

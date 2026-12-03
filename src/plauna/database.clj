@@ -664,11 +664,6 @@
                                            :errors (or errors 0) :remaining (or remaining 0)}
                                      :where [:= :id id]})))
 
-(defn running-parse-batch-count
-  "How many folder parse runs (or retries) are running right now."
-  []
-  (long (or (:count (jdbc/execute-one! (ds) ["SELECT COUNT(*) AS count FROM parse_batches WHERE status = 'running'"] builder-function)) 0)))
-
 (defn abort-running-parse-batches!
   "Called at startup: a run that was still 'running' when Plauna stopped can never finish, so mark it
    aborted instead of showing it as running forever."

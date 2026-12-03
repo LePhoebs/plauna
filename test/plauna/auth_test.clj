@@ -230,24 +230,24 @@ bzuLfe5C33mbwSNMdxoMu/9snkZOnkLj4oHIyDrEWQ7LkAVv+Lqx0RRp0EU1AOek
   "The response time does not reveal whether the login name was right")
 
 (deftest login-attempts-slow-down-after-failures
+  (let [now 10000000
+        pause (fn [failures] (#'auth/delay-millis {:count failures :last-failure now} now))]
+    (is (= [0 250 1000 2250 4000] (map pause [0 1 2 3 4])) "The pause grows with each failure")
+    (is (= auth/max-login-delay-millis (pause 9)) "The brake is capped")
+    (is (zero? (#'auth/delay-millis {:count 4 :last-failure now} (+ now auth/login-failure-window-millis)))
+        "Failures that left the window no longer count"))
   (auth/reset-login-throttle!)
-  (is (zero? (auth/login-delay-millis "a")))
-  (auth/record-login-failure! "a")
-  (is (= 250 (auth/login-delay-millis "a")))
-  (dotimes [_ 3] (auth/record-login-failure! "a"))
-  (is (= 4000 (auth/login-delay-millis "a")))
-  (dotimes [_ 5] (auth/record-login-failure! "a"))
-  (is (= auth/max-login-delay-millis (auth/login-delay-millis "a")) "The brake is capped")
+  (is (zero? (auth/claim-login-attempt! "a")))
+  (is (pos? (auth/login-wait-remaining-millis "a")) "A checked attempt counts as a failure until it succeeds")
   (auth/record-login-success! "a")
-  (is (zero? (auth/login-delay-millis "a")) "A successful login clears the brake")
+  (is (zero? (auth/login-wait-remaining-millis "a")) "A successful login clears the brake")
   (auth/reset-login-throttle!))
 
 (deftest attempts-during-the-pause-are-refused-without-a-password-check
   (auth/reset-login-throttle!)
   (is (zero? (auth/login-wait-remaining-millis "a")))
-  (dotimes [_ 4] (auth/record-login-failure! "a"))
-  (let [remaining (auth/login-wait-remaining-millis "a")]
-    (is (< 3500 remaining 4001) "Right after four failures the whole 4 s pause is still ahead"))
+  (auth/claim-login-attempt! "a")
+  (is (< 0 (auth/login-wait-remaining-millis "a") 251) "Right after a failure its whole pause is still ahead")
   (auth/record-login-success! "a")
   (is (zero? (auth/login-wait-remaining-millis "a")))
   (auth/reset-login-throttle!))
@@ -262,8 +262,8 @@ bzuLfe5C33mbwSNMdxoMu/9snkZOnkLj4oHIyDrEWQ7LkAVv+Lqx0RRp0EU1AOek
 
 (deftest a-guessing-client-slows-down-only-itself
   (auth/reset-login-throttle!)
-  (dotimes [_ 6] (auth/record-login-failure! "attacker"))
-  (is (pos? (auth/claim-login-attempt! "attacker")))
+  (is (zero? (auth/claim-login-attempt! "attacker")))
+  (is (pos? (auth/claim-login-attempt! "attacker")) "Its failed attempt holds it back")
   (is (zero? (auth/claim-login-attempt! "admin")) "Another client is checked at once")
   (auth/record-login-success! "admin")
   (auth/reset-login-throttle!))

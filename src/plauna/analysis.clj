@@ -319,11 +319,6 @@
         (swap! categorizer-cache assoc path {:stamp stamp :categorizer categorizer})
         categorizer))))
 
-(defn forget-cached-models!
-  "Drop every cached model (tests and diagnostics; production relies on the file stamp)."
-  []
-  (reset! categorizer-cache {}))
-
 (defn category-scores-for-tokens
   "Every label of the model with its probability for the tokens, most likely first, as
    [{:name label :confidence p}]. Unlike categorize-tokens this ignores the categorization threshold:
