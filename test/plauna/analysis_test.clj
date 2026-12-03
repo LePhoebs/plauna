@@ -35,101 +35,95 @@
     (is (= (str "7 " (s/join " " tokens) "\n") training-line)
         "The serialized training example contains exactly the prediction features")))
 
-(deftest categorization-model-names-map-to-opennlp-trainers
-  (is (= "NAIVEBAYES" (analysis/categorization-algorithm "naive-bayes")))
-  (is (= "MAXENT" (analysis/categorization-algorithm "maxent"))))
+(def ^:private shop-and-friends
+  "Training examples: label 1 for the shop's invoices, label 2 for a friend's dinner."
+  (str "1 sender-domain:shop.example subject:invoice body:payment\n"
+       "2 sender-domain:friends.example subject:dinner body:tomorrow\n"))
+
+(def ^:private invoice-tokens ["sender-domain:shop.example" "subject:invoice" "body:payment"])
+
+(defn- with-temp-file
+  "Call (f file) with a new temporary file holding content (nil leaves it empty); it is deleted afterwards."
+  [suffix content f]
+  (let [file (java.io.File/createTempFile "plauna-test-" suffix)]
+    (try (when content (spit file content))
+         (f file)
+         (finally (io/delete-file file true)))))
+
+(defn- with-trained-model
+  "Train model-type on the training lines samples and call (f model-file) with the serialized model;
+   progress-fn gets the training's progress events."
+  ([samples f] (with-trained-model samples "naive-bayes" (fn [_] nil) f))
+  ([samples model-type progress-fn f]
+   (with-temp-file ".train" samples
+     (fn [training-file]
+       (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] model-type progress-fn))]
+         (with-temp-file ".bin" nil
+           (fn [model-file]
+             (with-open [os (io/output-stream model-file)]
+               (analysis/serialize-and-write-model! (:model trained) os))
+             (f model-file))))))))
 
 (deftest naive-bayes-and-maxent-can-train-the-same-feature-data
-  (let [training-file (java.io.File/createTempFile "plauna-training-" ".train")
-        model-file (java.io.File/createTempFile "plauna-model-" ".bin")
-        samples (str "1 sender-domain:shop.example subject:invoice body:payment\n"
-                     "1 sender-domain:shop.example subject:receipt body:purchase\n"
-                     "1 sender-domain:billing.example subject:invoice body:amount\n"
-                     "2 sender-domain:friends.example subject:dinner body:tomorrow\n"
-                     "2 sender-domain:friends.example subject:weekend body:meeting\n"
-                     "2 sender-domain:club.example subject:invitation body:party\n")]
-    (try
-      (spit training-file samples)
-      (doseq [model ["naive-bayes" "maxent"]]
-        (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] model))]
-          (with-open [os (io/output-stream model-file)]
-            (analysis/serialize-and-write-model! (:model trained) os))
-          (is (= "1" (:name (analysis/categorize-tokens
-                              ["sender-domain:shop.example" "subject:invoice" "body:payment"]
-                              model-file)))
-              (str model " produces a readable classifier"))))
-      (finally
-        (io/delete-file training-file true)
-        (io/delete-file model-file true)))))
+  (doseq [model ["naive-bayes" "maxent"]]
+    (with-trained-model (str shop-and-friends
+                             "1 sender-domain:shop.example subject:receipt body:purchase\n"
+                             "1 sender-domain:billing.example subject:invoice body:amount\n"
+                             "2 sender-domain:friends.example subject:weekend body:meeting\n"
+                             "2 sender-domain:club.example subject:invitation body:party\n")
+      model (fn [_] nil)
+      (fn [model-file]
+        (is (= "1" (:name (analysis/categorize-tokens invoice-tokens model-file)))
+            (str model " produces a readable classifier"))))))
 
 (deftest maxent-training-reports-iteration-progress
-  (let [training-file (java.io.File/createTempFile "plauna-training-" ".train")
-        events (atom [])]
-    (try
-      (spit training-file (str "1 sender-domain:shop.example subject:invoice body:payment\n"
-                               "2 sender-domain:friends.example subject:dinner body:tomorrow\n"))
-      (let [trained (analysis/train-data [{:language "eng" :file training-file}] "maxent" #(swap! events conj %))]
-        (is (= 1 (count trained)))
-        (is (some? (:model (first trained))))
-        (is (= {:language "eng" :iteration 0 :iterations analysis/training-iterations}
-               (first @events))
-            "Training announces the language before the first iteration")
-        (is (some #(and (pos? (:iteration %)) (= "eng" (:language %))) @events)
-            "MaxEnt reports finished iterations")
-        (is (:done? (last @events)) "The final event marks the end of training"))
-      (finally
-        (io/delete-file training-file true)))))
+  (let [events (atom [])]
+    (with-temp-file ".train" shop-and-friends
+      (fn [training-file]
+        (let [trained (analysis/train-data [{:language "eng" :file training-file}] "maxent" #(swap! events conj %))]
+          (is (= 1 (count trained)))
+          (is (some? (:model (first trained))))
+          (is (= {:language "eng" :iteration 0 :iterations analysis/training-iterations}
+                 (first @events))
+              "Training announces the language before the first iteration")
+          (is (some #(and (pos? (:iteration %)) (= "eng" (:language %))) @events)
+              "MaxEnt reports finished iterations")
+          (is (:done? (last @events)) "The final event marks the end of training"))))))
 
 (deftest training-file-outcomes-counts-samples-and-labels
-  (let [training-file (java.io.File/createTempFile "plauna-training-" ".train")]
-    (try
-      (spit training-file "1 subject:a body:b\n1 subject:c\n\n2 subject:d\n")
-      (is (= {:samples 3 :labels #{"1" "2"}} (analysis/training-file-outcomes training-file)))
-      (finally (io/delete-file training-file true)))))
+  (with-temp-file ".train" "1 subject:a body:b\n1 subject:c\n\n2 subject:d\n"
+    #(is (= {:samples 3 :labels #{"1" "2"}} (analysis/training-file-outcomes %)))))
 
 (deftest a-failing-language-does-not-abort-the-other-models
-  (let [good (java.io.File/createTempFile "plauna-training-good-" ".train")
-        single (java.io.File/createTempFile "plauna-training-single-" ".train")]
-    (try
-      (spit good (str "1 sender-domain:shop.example subject:invoice body:payment\n"
-                      "2 sender-domain:friends.example subject:dinner body:tomorrow\n"))
-      (spit single "1 sender-domain:shop.example subject:invoice body:payment\n")
-      (let [results (analysis/train-data [{:language "eng" :file good} {:language "deu" :file single}] "naive-bayes")]
-        (is (= ["eng" "deu"] (mapv :language results)))
-        (is (some? (:model (first results))) "The trainable language still yields a model")
-        (is (nil? (:model (second results))))
-        (is (instance? Exception (:error (second results))) "The single-outcome language reports its error instead of throwing"))
-      (finally
-        (io/delete-file good true)
-        (io/delete-file single true)))))
+  (with-temp-file ".train" shop-and-friends
+    (fn [good]
+      (with-temp-file ".train" "1 sender-domain:shop.example subject:invoice body:payment\n"
+        (fn [single]
+          (let [results (analysis/train-data [{:language "eng" :file good} {:language "deu" :file single}] "naive-bayes")]
+            (is (= ["eng" "deu"] (mapv :language results)))
+            (is (some? (:model (first results))) "The trainable language still yields a model")
+            (is (nil? (:model (second results))))
+            (is (instance? Exception (:error (second results))) "The single-outcome language reports its error instead of throwing")))))))
 
 (deftest lbfgs-maxent-trains-and-predicts
-  (let [training-file (java.io.File/createTempFile "plauna-training-" ".train")
-        model-file (java.io.File/createTempFile "plauna-model-" ".bin")
-        events (atom [])]
-    (try
-      (spit training-file (str "1 sender-domain:shop.example subject:invoice body:payment\n"
-                               "1 sender-domain:shop.example subject:receipt body:purchase\n"
-                               "2 sender-domain:friends.example subject:dinner body:tomorrow\n"
-                               "2 sender-domain:friends.example subject:weekend body:meeting\n"))
-      (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] "maxent-qn" #(swap! events conj %)))]
-        (is (some? (:model trained)))
-        (with-open [os (io/output-stream model-file)]
-          (analysis/serialize-and-write-model! (:model trained) os))
-        (is (= "1" (:name (analysis/categorize-tokens ["sender-domain:shop.example" "subject:invoice" "body:payment"] model-file))))
+  (let [events (atom [])]
+    (with-trained-model (str shop-and-friends
+                             "1 sender-domain:shop.example subject:receipt body:purchase\n"
+                             "2 sender-domain:friends.example subject:weekend body:meeting\n")
+      "maxent-qn" #(swap! events conj %)
+      (fn [model-file]
+        (is (= "1" (:name (analysis/categorize-tokens invoice-tokens model-file))))
         (is (= "2" (:name (analysis/categorize-tokens ["sender-domain:friends.example" "subject:dinner"] model-file))))
-        (is (not= "1" (:name (analysis/categorize-tokens ["sender-domain:shop.example" "subject:invoice" "body:payment"] model-file #(not= "1" %))))
+        (is (not= "1" (:name (analysis/categorize-tokens invoice-tokens model-file #(not= "1" %))))
             "The label of a deleted category never wins")
-        (is (:done? (last @events)) "A trainer without iteration callbacks still reports completion"))
-      (finally
-        (io/delete-file training-file true)
-        (io/delete-file model-file true)))))
+        (is (:done? (last @events)) "A trainer without iteration callbacks still reports completion")))))
 
 (deftest training-parameters-carry-algorithm-and-threads
   (let [params (analysis/training-parameters "maxent-qn" 4)]
     (is (= "MAXENT_QN" (.getStringParameter params "Algorithm" "")))
     (is (= 4 (.getIntParameter params "Threads" 1))))
   (is (= "MAXENT" (.getStringParameter (analysis/training-parameters "maxent") "Algorithm" "")))
+  (is (= "NAIVEBAYES" (.getStringParameter (analysis/training-parameters "naive-bayes") "Algorithm" "")))
   (is (= 1 (.getIntParameter (analysis/training-parameters "maxent") "Threads" 0)) "Single-threaded unless asked otherwise"))
 
 (deftest format-training-lines-skips-unusable-pairs
@@ -144,24 +138,15 @@
     (is (clojure.string/includes? (analysis/training-tokens-text email) "sender-domain:example.com"))))
 
 (deftest categorization-models-are-loaded-once-and-reloaded-when-the-file-changes
-  (let [training-file (java.io.File/createTempFile "plauna-training-" ".train")
-        model-file (java.io.File/createTempFile "plauna-model-" ".bin")]
-    (try
-      (spit training-file (str "1 sender-domain:shop.example subject:invoice body:payment\n"
-                               "2 sender-domain:friends.example subject:dinner body:tomorrow\n"))
-      (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] "naive-bayes"))]
-        (with-open [os (io/output-stream model-file)]
-          (analysis/serialize-and-write-model! (:model trained) os)))
+  (with-trained-model shop-and-friends
+    (fn [model-file]
       (let [first-load (analysis/categorizer-for model-file)]
         (is (identical? first-load (analysis/categorizer-for model-file))
             "The deserialized model is reused for the next e-mail instead of being read from disk again")
-        (is (= "1" (:name (analysis/categorize-tokens ["sender-domain:shop.example" "subject:invoice" "body:payment"] model-file))))
+        (is (= "1" (:name (analysis/categorize-tokens invoice-tokens model-file))))
         (.setLastModified model-file (+ (.lastModified model-file) 5000))
         (is (not (identical? first-load (analysis/categorizer-for model-file)))
-            "A replaced model file (new stamp) is loaded afresh"))
-      (finally
-        (io/delete-file training-file true)
-        (io/delete-file model-file true))))
+            "A replaced model file (new stamp) is loaded afresh"))))
   "Categorizing thousands of e-mails deserializes each model once, not once per e-mail")
 
 (deftest language-detection-never-throws
@@ -183,28 +168,17 @@
   "An exception in the categorizer must not lose the e-mail in the enrichment pipeline")
 
 (deftest category-scores-list-every-label-most-likely-first-regardless-of-the-threshold
-  (let [training-file (java.io.File/createTempFile "plauna-training-" ".train")
-        model-file (java.io.File/createTempFile "plauna-model-" ".bin")]
-    (try
-      (spit training-file (str "1 sender-domain:shop.example subject:invoice body:payment\n"
-                               "2 sender-domain:friends.example subject:dinner body:tomorrow\n"
-                               "3 sender-domain:club.example subject:training body:saturday\n"))
-      (let [trained (first (analysis/train-data [{:language "eng" :file training-file}] "naive-bayes"))]
-        (with-open [os (io/output-stream model-file)]
-          (analysis/serialize-and-write-model! (:model trained) os)))
+  (with-trained-model (str shop-and-friends "3 sender-domain:club.example subject:training body:saturday\n")
+    (fn [model-file]
       (with-redefs [plauna.preferences/categorization-threshold (constantly 1.0)]
-        (let [tokens ["sender-domain:shop.example" "subject:invoice" "body:payment"]
-              scores (analysis/category-scores-for-tokens tokens model-file)]
-          (is (nil? (:name (analysis/categorize-tokens tokens model-file))) "Below the threshold nothing is assigned")
+        (let [scores (analysis/category-scores-for-tokens invoice-tokens model-file)]
+          (is (nil? (:name (analysis/categorize-tokens invoice-tokens model-file))) "Below the threshold nothing is assigned")
           (is (= #{"1" "2" "3"} (set (map :name scores))) "Yet every label still has a score")
           (is (= "1" (:name (first scores))))
           (is (apply >= (map :confidence scores)) "Most likely first")
           (is (< 0.99 (reduce + (map :confidence scores)) 1.01))))
-      (is (= [] (analysis/category-scores-for-tokens [] model-file)))
-      (is (= [] (analysis/category-scores-for-tokens ["x"] (java.io.File. "/nonexistent/model.bin"))))
-      (finally
-        (io/delete-file training-file true)
-        (io/delete-file model-file true)))))
+      (is (= [] (analysis/category-scores-for-tokens [] model-file)))))
+  (is (= [] (analysis/category-scores-for-tokens ["x"] (java.io.File. "/nonexistent/model.bin")))))
 
 (deftest an-mbox-email-that-is-already-stored-is-not-categorized-again
   (with-redefs [plauna.database/email-exists? (fn [message-id] (= "<stored@x>" message-id))
